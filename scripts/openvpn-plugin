@@ -35,6 +35,7 @@ SUPPORTED_SUFFIXES = {".ovpn", ".conf"}
 # which is how most providers ship certificate bundles.
 SCAN_DEPTH = 1
 SECRET_FIELDS = ("username", "password", "cert-pass")
+PROFILE_OPTIONS = ("autoReconnect", "splitTunnel")
 # NM_SETTING_SECRET_FLAG_NOT_SAVED: NetworkManager never persists the secret and
 # asks a secret agent (here, nmcli's passwd-file) on every activation.
 SECRET_FLAG_NOT_SAVED = "2"
@@ -192,6 +193,15 @@ def save_state(state: dict[str, dict[str, Any]]) -> None:
     temporary.write_text(json.dumps(state, indent=2) + "\n")
     os.chmod(temporary, 0o600)
     temporary.replace(STATE_FILE)
+
+
+def profile_options(record: dict[str, Any]) -> dict[str, bool]:
+    # The top-level splitTunnel flag tracks changes made to a NetworkManager
+    # connection. Only nested options are user choices, including explicit Off.
+    options = record.get("options")
+    if not isinstance(options, dict):
+        return {}
+    return {key: options[key] for key in PROFILE_OPTIONS if isinstance(options.get(key), bool)}
 
 
 def parse_terse_line(line: str) -> list[str]:
@@ -576,6 +586,7 @@ def ensure_imported(path: Path, state: dict[str, dict[str, Any]], info: ConfigIn
     connection_name = existing.get("name") or unique_connection_name(fallback_name, connections)
     run(["nmcli", "connection", "modify", "uuid", uuid, "connection.id", connection_name])
     state[key] = {**existing, "uuid": uuid, "blobs": blobs}
+    state[key].pop("splitTunnel", None)  # A new UUID has no plugin-applied routing changes yet.
     save_state(state)
     return state[key]
 
@@ -609,9 +620,9 @@ def command_list(args: argparse.Namespace) -> None:
         record = state.get(str(path), {})
         uuid = record.get("uuid", "")
         if uuid and uuid not in connections:
-            # The NetworkManager profile was deleted elsewhere. Keep the custom
-            # name, and the blob list so Delete can still clean those files up.
-            record = {key: value for key, value in record.items() if key in {"name", "blobs"} and value}
+            # Keep per-file settings and extracted files if the NetworkManager
+            # connection was deleted elsewhere.
+            record = {key: value for key, value in record.items() if key in {"name", "blobs", "options"} and value}
             if record:
                 state[str(path)] = record
             else:
@@ -636,6 +647,7 @@ def command_list(args: argparse.Namespace) -> None:
                 "relativePath": str(path.relative_to(directory)) if path.is_relative_to(directory) else path.name,
                 "name": record.get("name") or default_name(path, directory),
                 "customName": bool(record.get("name")),
+                "options": profile_options(record),
                 "uuid": uuid,
                 "imported": bool(uuid),
                 "state": connection.get("state", "") if connection else "",
@@ -686,6 +698,32 @@ def command_save_credentials(args: argparse.Namespace) -> None:
     for name in required:
         secret_store(path, name, values[name])
     emit({"ok": True, "message": tr("result.saved", path.stem)})
+
+
+def command_save_options(args: argparse.Namespace) -> None:
+    path = str(require_config(args.config))
+    changes = read_payload()
+    if not changes or any(
+        key not in PROFILE_OPTIONS or (value is not None and not isinstance(value, bool)) for key, value in changes.items()
+    ):
+        raise WidgetError(tr("error.invalidPayload"))
+
+    state = load_state()
+    record = state.setdefault(path, {})
+    options = profile_options(record)
+    for key, value in changes.items():
+        if value is None:
+            options.pop(key, None)  # Follow the widget default again.
+        else:
+            options[key] = value
+    if options:
+        record["options"] = options
+    else:
+        record.pop("options", None)
+    if not record:
+        state.pop(path)
+    save_state(state)
+    emit({"ok": True, "options": options})
 
 
 def command_rename(args: argparse.Namespace) -> None:
@@ -762,10 +800,11 @@ def command_connect(args: argparse.Namespace) -> None:
     name = display_name(path, state.get(str(path), {}), args.config_dir)
     record = ensure_imported(path, state, info, name)
     uuid = record["uuid"]
+    options = profile_options(record)
 
     modify = []
     restore = []
-    if args.auto_reconnect:
+    if options.get("autoReconnect", args.auto_reconnect):
         # NetworkManager snapshots vpn.persistent at activation. Leave a
         # profile that already has it enabled alone. nmcli localizes yes/no.
         persistent = run(["env", "LC_ALL=C", "nmcli", "--get-values", "vpn.persistent", "connection", "show", "uuid", uuid])
@@ -785,7 +824,7 @@ def command_connect(args: argparse.Namespace) -> None:
     # whatever routes the server pushes. Turning split tunneling back off
     # undoes only what it set, so a profile split by hand keeps its routing.
     split_changed = False
-    if args.split_tunnel:
+    if options.get("splitTunnel", args.split_tunnel):
         modify += ["ipv4.never-default", "yes", "ipv6.never-default", "yes"]
         split_changed = not record.get("splitTunnel")
         record["splitTunnel"] = True
@@ -799,8 +838,8 @@ def command_connect(args: argparse.Namespace) -> None:
     if modify:
         # Keep session overrides in memory. The restore below commits the
         # remaining settings (secret flags and routing) to the saved profile.
-        options = ["--temporary"] if restore else []
-        run(["nmcli", "connection", "modify", *options, "uuid", uuid, *modify])
+        temporary = ["--temporary"] if restore else []
+        run(["nmcli", "connection", "modify", *temporary, "uuid", uuid, *modify])
 
     password_file = ""
     try:
@@ -1192,6 +1231,7 @@ def parser() -> argparse.ArgumentParser:
 
     for name, handler in (
         ("save-credentials", command_save_credentials),
+        ("save-options", command_save_options),
         ("rename", command_rename),
         ("connect", command_connect),
         ("disconnect", command_disconnect),
@@ -1210,12 +1250,12 @@ def parser() -> argparse.ArgumentParser:
             action_parser.add_argument(
                 "--auto-reconnect",
                 action="store_true",
-                help="let NetworkManager keep this VPN session across network changes and outages",
+                help="default to keeping this VPN session across network changes unless the profile overrides it",
             )
             action_parser.add_argument(
                 "--split-tunnel",
                 action="store_true",
-                help="route only the networks the VPN pushes, not all traffic",
+                help="default to routing only the networks the VPN pushes unless the profile overrides it",
             )
         action_parser.set_defaults(handler=handler)
     return root

@@ -265,10 +265,71 @@ class DiscoveryTests(TempDirTestCase):
         save_state.assert_not_called()
 
 
+class ProfileOptionTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.path = self.write("profiles/work.ovpn", CLIENT)
+        self.enterContext(patch.object(module, "STATE_DIR", self.root / "state"))
+        self.enterContext(patch.object(module, "STATE_FILE", self.root / "state/profiles.json"))
+        self.run_command = self.enterContext(patch.object(module, "run"))
+
+    def save(self, changes):
+        args = module.parser().parse_args(["save-options", "--config", str(self.path)])
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(changes))),
+            patch("sys.stdout", io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            args.handler(args)
+        return json.loads(output.getvalue())["options"]
+
+    def test_save_and_clear_independent_choices_before_import(self):
+        self.assertEqual(self.save({"splitTunnel": True}), {"splitTunnel": True})
+        self.assertEqual(self.save({"autoReconnect": False}), {"splitTunnel": True, "autoReconnect": False})
+        self.assertEqual(self.save({"splitTunnel": None}), {"autoReconnect": False})
+        self.assertEqual(module.load_state(), {str(self.path): {"options": {"autoReconnect": False}}})
+        self.assertEqual(self.save({"autoReconnect": None}), {})
+        self.assertEqual(module.load_state(), {})
+        self.run_command.assert_not_called()
+
+    def test_changing_options_preserves_connection_and_other_profiles(self):
+        record = {"uuid": "u1", "name": "Office", "blobs": ["ca.pem"], "splitTunnel": True}
+        other = {"uuid": "u2", "options": {"autoReconnect": True}}
+        module.save_state({str(self.path): record, "other": other})
+        self.save({"splitTunnel": False})
+        self.assertEqual(module.load_state(), {str(self.path): {**record, "options": {"splitTunnel": False}}, "other": other})
+        self.save({"splitTunnel": None})
+        self.assertEqual(module.load_state(), {str(self.path): record, "other": other})
+        self.run_command.assert_not_called()
+
+    def test_invalid_changes_are_rejected_as_a_whole(self):
+        for changes in ({}, {"autoReconnect": 0}, {"splitTunnel": "false"}, {"splitTunnel": True, "uuid": None}):
+            with self.subTest(changes=changes), self.assertRaises(module.WidgetError):
+                self.save(changes)
+        self.assertFalse(module.STATE_FILE.exists())
+
+    def test_list_retains_choices_when_networkmanager_connection_disappears(self):
+        options = {"autoReconnect": False}
+        module.save_state({str(self.path): {"uuid": "gone", "splitTunnel": True, "options": options}})
+        args = module.parser().parse_args(["list", "--config-dir", str(self.path.parent)])
+        with (
+            patch.object(module, "nm_connections", return_value={}),
+            patch.object(module, "stored_secret_index", return_value={}),
+            patch("sys.stdout", io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            args.handler(args)
+        profile = json.loads(output.getvalue())["profiles"][0]
+        self.assertFalse(profile["imported"])
+        self.assertEqual(profile["options"], options)
+        self.assertEqual(module.load_state(), {str(self.path): {"options": options}})
+
+
 class ImportTests(TempDirTestCase):
-    def test_import_uses_name_assigned_before_first_connection(self):
+    def test_import_keeps_name_and_options_assigned_before_first_connection(self):
         path = self.write("office.ovpn", CLIENT)
-        state = {str(path): {"name": "Main office"}}
+        settings = {"name": "Main office", "options": {"splitTunnel": True, "autoReconnect": False}}
+        state = {str(path): settings}
         imported = connection("vpn-uuid", "office")
 
         with (
@@ -278,7 +339,7 @@ class ImportTests(TempDirTestCase):
         ):
             record = module.ensure_imported(path, state, module.inspect_config(path), "office")
 
-        self.assertEqual(record, {"name": "Main office", "uuid": "vpn-uuid", "blobs": []})
+        self.assertEqual(record, {**settings, "uuid": "vpn-uuid", "blobs": []})
         self.assertEqual(
             run.call_args_list,
             [
@@ -371,6 +432,41 @@ class ConnectTests(TempDirTestCase):
         setting = next(item for item in widget["schema"] if item["key"] == "autoReconnect")
         self.assertIs(widget["defaults"]["autoReconnect"], True)
         self.assertIs(setting["defaultValue"], True)
+
+    def test_profile_choices_override_both_widget_defaults_independently(self):
+        work = self.write("work.ovpn", CLIENT)
+        travel = self.write("travel.ovpn", CLIENT)
+        state = {
+            str(work): {"uuid": "u1", "options": {"splitTunnel": True, "autoReconnect": False}},
+            str(travel): {"uuid": "u2", "options": {"splitTunnel": False, "autoReconnect": True}},
+        }
+        run, _, _ = self.connect(work, state, {}, "--auto-reconnect")
+        self.assertEqual(
+            run.call_args_list,
+            [
+                call(["nmcli", "connection", "modify", "uuid", "u1", "ipv4.never-default", "yes", "ipv6.never-default", "yes"]),
+                call(["nmcli", "connection", "up", "uuid", "u1"]),
+            ],
+        )
+        run, _, _ = self.connect(travel, state, {}, "--split-tunnel")
+        self.assertEqual(
+            run.call_args_list,
+            [
+                call(["env", "LC_ALL=C", "nmcli", "--get-values", "vpn.persistent", "connection", "show", "uuid", "u2"]),
+                call(["nmcli", "connection", "modify", "--temporary", "uuid", "u2", "vpn.persistent", "yes"]),
+                call(["nmcli", "connection", "up", "uuid", "u2"]),
+                call(["nmcli", "connection", "modify", "uuid", "u2", "vpn.persistent", "no"], check=True),
+            ],
+        )
+
+    def test_inherited_option_tracks_the_widget_while_an_override_stays_fixed(self):
+        path = self.write("office.ovpn", CLIENT)
+        state = {str(path): {"uuid": "u1", "options": {"autoReconnect": False}}}
+        run, _, _ = self.connect(path, state, {}, "--auto-reconnect", "--split-tunnel")
+        self.assertEqual(run.call_args_list[0].args[0][-4:], ["ipv4.never-default", "yes", "ipv6.never-default", "yes"])
+        run, _, _ = self.connect(path, state, {}, "--auto-reconnect")
+        self.assertEqual(run.call_args_list[0].args[0][-4:], ["ipv4.never-default", "no", "ipv6.never-default", "no"])
+        self.assertEqual(state[str(path)], {"uuid": "u1", "options": {"autoReconnect": False}})
 
     def test_auto_reconnect_applies_only_to_the_active_session(self):
         path = self.write("c.ovpn", CLIENT)

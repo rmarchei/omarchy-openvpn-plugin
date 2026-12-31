@@ -41,6 +41,8 @@ Panel {
   readonly property bool connecting: actionKind === "connect" || activeProfiles.some(function(profile) { return profile.state === "activating" })
 
   property var profiles: []
+  property string optionsPath: ""
+  property bool refreshPending: false
   property string missingPackages: ""
   property bool packageCheckFailed: false
   property bool setupOffered: false
@@ -185,6 +187,7 @@ Panel {
   }
 
   function openCredentials(profile, thenConnect) {
+    optionsPath = ""
     closeRename()
     deletePath = ""
     editPath = profile.path
@@ -209,6 +212,7 @@ Panel {
   }
 
   function openRename(profile) {
+    optionsPath = ""
     closeCredentials()
     deletePath = ""
     renamePath = profile.path
@@ -232,6 +236,19 @@ Panel {
       return
     }
     runAction("rename", renamePath, JSON.stringify({ name: name }) + "\n")
+  }
+
+  function toggleOptions(profile) {
+    closeCredentials()
+    closeRename()
+    deletePath = ""
+    optionsPath = optionsPath === profile.path ? "" : profile.path
+  }
+
+  function saveOption(path, key, choice) {
+    const change = {}
+    change[key] = choice === "default" ? null : choice === "on"
+    runAction("save-options", path, JSON.stringify(change) + "\n")
   }
 
   function actionCommand(kind, path) {
@@ -287,6 +304,7 @@ Panel {
 
   // Two clicks: the first arms the button, the second deletes.
   function deleteProfile(profile) {
+    optionsPath = ""
     if (deletePath !== profile.path) {
       deletePath = profile.path
       return
@@ -317,6 +335,7 @@ Panel {
 
   onOpenedChanged: {
     deletePath = ""
+    optionsPath = ""
     if (opened) {
       refresh(true)
     } else {
@@ -372,6 +391,12 @@ Panel {
     stdout: StdioCollector { id: listOutput; waitForEnd: true }
     stderr: StdioCollector { id: listError; waitForEnd: true }
     onExited: function(exitCode) {
+      // An action may have finished while this older snapshot was loading.
+      if (root.refreshPending) {
+        root.refreshPending = false
+        Qt.callLater(root.refresh)
+        return
+      }
       var result = root.parseResult(listOutput.text)
       if (exitCode === 0 && result.ok) {
         root.profiles = result.profiles || []
@@ -422,8 +447,12 @@ Panel {
       root.actionKind = ""
       root.actionPath = ""
       root.cancelling = false
+      if (listProcess.running) root.refreshPending = true
       if (exitCode === 0 && result.ok) {
-        if (completedKind === "add-profile" && result.added && result.added.length > 1) {
+        if (completedKind === "save-options") {
+          // The selected button shows the saved value without shifting the panel.
+          root.message = ""
+        } else if (completedKind === "add-profile" && result.added && result.added.length > 1) {
           root.message = strings.tn("result.addedCount", result.added.length)
             .arg(Commons.I18n.formatNumber(result.added.length)).arg(completedPath.split("/").pop())
         } else {
@@ -522,7 +551,10 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       blocked: root.editPath !== "" || root.renamePath !== ""
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.optionsPath !== "") root.optionsPath = ""
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
         if (text === "r" || text === "R") {
@@ -666,6 +698,7 @@ Panel {
                 required property var modelData
                 readonly property bool pending: root.actionKind === "connect" && root.actionPath === modelData.path
                 readonly property bool live: pending || modelData.active || modelData.state === "activating"
+                readonly property bool optionsOpen: root.optionsPath === modelData.path
                 readonly property bool confirmingDelete: root.deletePath === modelData.path
                 readonly property var details: modelData.details || ({})
                 width: parent.width
@@ -746,6 +779,17 @@ Panel {
                     }
 
                     PanelActionButton {
+                      enabled: !actionProcess.running
+                      iconText: "󰒓"
+                      tooltipText: strings.t("action.options")
+                      hasCursor: profileItem.optionsOpen
+                      foreground: root.foreground
+                      fontFamily: root.fontFamily
+                      Layout.alignment: Qt.AlignVCenter
+                      onClicked: root.toggleOptions(profileItem.modelData)
+                    }
+
+                    PanelActionButton {
                       visible: !profileItem.live
                       iconText: "󰏫"
                       tooltipText: strings.t("action.rename")
@@ -787,6 +831,33 @@ Panel {
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
                       onClicked: root.activate(profileItem.modelData)
+                    }
+                  }
+
+                  Loader {
+                    active: profileItem.optionsOpen
+                    visible: active
+                    Layout.fillWidth: true
+                    sourceComponent: ColumnLayout {
+                      spacing: Style.space(6)
+
+                      OptionRow {
+                        profile: profileItem.modelData
+                        optionKey: "splitTunnel"
+                        label: strings.t("options.splitTunnel")
+                        defaultOn: root.splitTunnel
+                      }
+                      OptionRow {
+                        profile: profileItem.modelData
+                        optionKey: "autoReconnect"
+                        label: strings.t("options.autoReconnect")
+                        defaultOn: root.autoReconnect
+                      }
+                      InfoLabel {
+                        Layout.fillWidth: true
+                        text: strings.t("options.nextConnection")
+                        wrapMode: Text.WordWrap
+                      }
                     }
                   }
 
@@ -939,6 +1010,41 @@ Panel {
             }
           }
         }
+      }
+    }
+  }
+
+  component OptionRow: GridLayout {
+    id: optionRow
+    required property var profile
+    required property string optionKey
+    required property string label
+    required property bool defaultOn
+    readonly property var overrideValue: (profile.options || {})[optionKey]
+    Layout.fillWidth: true
+    columns: width >= title.implicitWidth + choices.implicitWidth + columnSpacing ? 2 : 1
+    columnSpacing: Style.space(8)
+    rowSpacing: Style.space(4)
+
+    InfoValue {
+      id: title
+      text: optionRow.label
+      horizontalAlignment: Text.AlignLeft
+    }
+
+    ButtonGroup {
+      id: choices
+      enabled: !actionProcess.running
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      value: optionRow.overrideValue === true ? "on" : optionRow.overrideValue === false ? "off" : "default"
+      options: [
+        { value: "default", label: optionRow.defaultOn ? strings.t("options.defaultOn") : strings.t("options.defaultOff") },
+        { value: "on", label: strings.t("options.on") },
+        { value: "off", label: strings.t("options.off") }
+      ]
+      onChanged: function(choice) {
+        if (choice !== value) root.saveOption(optionRow.profile.path, optionRow.optionKey, choice)
       }
     }
   }

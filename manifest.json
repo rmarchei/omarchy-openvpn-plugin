@@ -51,14 +51,14 @@
         "key": "autoReconnect",
         "type": "boolean",
         "label": "Reconnect automatically",
-        "description": "Let NetworkManager try to recover the VPN after a network change or outage. Applies on the next connect. Disconnecting manually ends the session.",
+        "description": "Let NetworkManager try to recover the VPN after a network change or outage. You can override this default per profile. Disconnecting manually ends the session.",
         "defaultValue": true
       },
       {
         "key": "splitTunnel",
         "type": "boolean",
         "label": "Route only the VPN's networks",
-        "description": "Send only the routes the VPN pushes through it and keep other traffic on your normal connection. Applies on the next connect. Off leaves routing to NetworkManager, which sends all traffic through the VPN by default.",
+        "description": "Send only the routes the VPN pushes through it and keep other traffic on your normal connection. Off leaves routing to NetworkManager. You can override this default per profile.",
         "defaultValue": false
       }
     ]

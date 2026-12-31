@@ -4,13 +4,12 @@ An [Omarchy](https://omarchy.org/) bar widget that manages multiple OpenVPN prof
 
 ![Checked shield in the Omarchy bar and Example VPN panel with live traffic, tunnel IP, session duration, and server](preview.png)
 
-Inspired by and based on [debba/omarchy-openvpn-widget](https://github.com/debba/omarchy-openvpn-widget).
-
 ## Highlights
 
 - **Multiple profiles.** Discovers `.ovpn` and `.conf` files in a directory and in its immediate subfolders (`~/.config/openvpn/office/client.ovpn`). A profile named generically, like `client.ovpn`, takes its folder's name.
 - **Several connections at once, or one at a time.** By default, connecting a profile disconnects the others. Turn off **One connection at a time** to keep several connected. The panel header lists every active profile and offers **Disconnect all**.
 - **Automatic reconnect.** By default, NetworkManager tries to keep your VPN connected when you switch Wi-Fi networks or briefly lose connectivity. A manual disconnect ends the session.
+- **Per-profile options.** Use split tunneling for work and keep a full tunnel for travel. Each profile can also have its own reconnect setting.
 - **Certificate authentication.** Each profile's auth type is detected from its file:
 
   | Profile contains | Asks for |
@@ -39,7 +38,7 @@ Passwords and private key passphrases are never stored in `shell.json`, the plug
 - Refreshing only reads keyring item *attributes*, so a locked keyring does not prompt until you actually connect.
 - The profile directory is created automatically (`0700`). On every refresh, the directory, each profile, the certificate and key files it references inside the directory, and the folders holding them lose group and other access. Owner permissions are kept, so helper scripts stay executable. Files you don't own, symlinks, and anything outside the directory are left alone.
 
-The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. It holds profile paths, NetworkManager UUIDs, custom display names, and the paths of certificate files NetworkManager extracted.
+The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. It holds profile paths, NetworkManager UUIDs, custom display names, per-profile options, and the paths of certificate files NetworkManager extracted.
 
 ## What you need
 
@@ -128,12 +127,22 @@ Middle-click the bar icon, or press `r` in the panel, to refresh.
 | Add profile (`+`, `a`) | always |
 | Connect | profile is disconnected and has no problems |
 | Cancel connection | the widget is connecting that profile |
+| Profile options (gear) | profile is connected or disconnected |
 | Rename | profile is disconnected |
 | Edit credentials / key passphrase | profile needs secrets |
 | Delete (click twice) | profile is disconnected |
 | Disconnect | profile is connected or connecting outside the widget |
 
-**Delete** removes the NetworkManager connection, the profile's keyring secrets, its custom name, the certificate files NetworkManager extracted for it, and the profile file itself. It also removes the certificate and key files the profile references from its own folder, unless another profile in the profile directory still uses them, and then the folder if that leaves it empty. Unrelated files in the folder and anything outside the profile directory are never touched.
+**Delete** removes the NetworkManager connection, the profile's keyring secrets, its custom name and options, the certificate files NetworkManager extracted for it, and the profile file itself. It also removes the certificate and key files the profile references from its own folder, unless another profile in the profile directory still uses them, and then the folder if that leaves it empty. Unrelated files in the folder and anything outside the profile directory are never touched.
+
+### Profile options
+
+Click the gear beside a profile to set **Split tunnel** and **Auto-reconnect** independently. Each choice saves immediately and takes effect the next time you connect from the widget. You can change either setting during a session without interrupting it.
+
+- **Default (on)** or **Default (off)** follows the current [widget setting](#widget-settings), including future changes. All profiles start here.
+- **On** or **Off** overrides the widget setting for this profile. Choose **Default** again to remove just that override.
+
+For example, set **Split tunnel** to **On** for work and **Off** for travel. With split tunneling off, NetworkManager follows the profile's own routing rules. **One connection at a time** still applies across all profiles.
 
 ### IPC
 

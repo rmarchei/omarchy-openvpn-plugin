@@ -25,6 +25,9 @@ Panel {
   readonly property bool splitTunnel: setting("splitTunnel", false) === true
   readonly property var activeProfiles: profiles.filter(function(profile) { return profile.active })
   readonly property bool anyActive: activeProfiles.length > 0
+  // NetworkManager also counts activating profiles as active. Only show a
+  // check once at least one tunnel is connected.
+  readonly property string connectionIcon: shieldIcon(activeProfiles.some(function(profile) { return profile.state === "activated" }))
   readonly property bool connecting: actionKind === "connect" || activeProfiles.some(function(profile) { return profile.state === "activating" })
 
   property var profiles: []
@@ -72,6 +75,10 @@ Panel {
     if (listProcess.running) return
     listProcess.command = [helperPath, "list", "--config-dir", configDirectory]
     listProcess.running = true
+  }
+
+  function shieldIcon(connected) {
+    return connected ? "󰕥" : "󰒙"
   }
 
   function heroTitle() {
@@ -418,7 +425,7 @@ Panel {
     id: barButton
     anchors.fill: parent
     bar: root.bar
-    text: root.anyActive ? "󰖂" : "󰦝"
+    text: root.connectionIcon
     // `active` paints the icon in the urgent color, so it flags problems only;
     // the glyph alone shows whether a profile is connected.
     active: root.shownError !== ""
@@ -469,7 +476,7 @@ Panel {
             implicitHeight: hero.implicitHeight
             // The hero's components are reached through `header` rather than
             // `root`, matching how the first-party panels expose panel state.
-            readonly property bool anyActive: root.anyActive
+            readonly property string iconText: root.connectionIcon
             readonly property bool canDisconnectAll: root.activeProfiles.length > 1 && !actionProcess.running
             readonly property color iconColor: root.anyActive ? root.foreground : root.dim
             function disconnectAll() { root.runAction("disconnect-all", "") }
@@ -483,7 +490,8 @@ Panel {
               fontFamily: root.fontFamily
               iconComponent: Component {
                 Text {
-                  text: header.anyActive ? "󰖂" : "󰦝"
+                  textFormat: Text.PlainText
+                  text: header.iconText
                   color: header.iconColor
                   font.family: hero.fontFamily
                   font.pixelSize: Style.font.display
@@ -605,7 +613,10 @@ Panel {
 
                     Text {
                       id: profileIcon
-                      text: profileItem.live ? "󰖂" : (profileItem.modelData.auth === "password" ? "󰦝" : "󰄤")
+                      textFormat: Text.PlainText
+                      text: profileItem.live
+                        ? root.shieldIcon(profileItem.modelData.state === "activated")
+                        : (profileItem.modelData.auth === "password" ? "󰦝" : "󰄤")
                       color: profileItem.live ? root.foreground : root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.icon

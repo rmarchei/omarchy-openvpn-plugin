@@ -29,12 +29,12 @@ jobs:
         run: python -m json.tool manifest.json >/dev/null
 
   qml:
-    name: QML and Omarchy validation
+    name: QML, Omarchy and OpenVPN import validation
     runs-on: ubuntu-latest
     container: archlinux:base
     steps:
-      - name: Install Qt, Quickshell and validation tools
-        run: pacman -Syu --needed --noconfirm git jq qt6-declarative quickshell
+      - name: Install Qt, Quickshell and the OpenVPN importer
+        run: pacman -Syu --needed --noconfirm git jq qt6-declarative quickshell python-gobject networkmanager-vpn-plugin-openvpn
       - uses: actions/checkout@v7
         with:
           path: plugin
@@ -55,6 +55,8 @@ jobs:
         run: omarchy/bin/omarchy-plugin-validate plugin
       - name: Lint QML
         run: OMARCHY_PATH="$PWD/omarchy" plugin/scripts/lint-qml
+      - name: Test the system Python and OpenVPN importer offline
+        run: python -m unittest discover -s plugin/tests -p test_backend.py -v
 
   ruff:
     name: Ruff

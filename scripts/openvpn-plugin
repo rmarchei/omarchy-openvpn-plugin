@@ -2,13 +2,15 @@
 """NetworkManager/OpenVPN backend for the Omarchy OpenVPN plugin."""
 
 # The system interpreter is used on purpose: the shell's PATH may put a
-# version manager's Python first, and the file chooser needs the system's
-# python-gobject.
+# version manager's Python first. The file chooser and in-place profile
+# updates need the system's python-gobject.
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 import hashlib
@@ -34,6 +36,7 @@ SUPPORTED_SUFFIXES = {".ovpn", ".conf"}
 # The configuration directory itself plus one level of per-profile folders,
 # which is how most providers ship certificate bundles.
 SCAN_DEPTH = 1
+OPENVPN_SERVICE = "org.freedesktop.NetworkManager.openvpn"
 SECRET_FIELDS = ("username", "password", "cert-pass")
 PROFILE_OPTIONS = ("autoReconnect", "splitTunnel")
 # NM_SETTING_SECRET_FLAG_NOT_SAVED: NetworkManager never persists the secret and
@@ -117,6 +120,7 @@ class ConfigInfo:
     static_key: bool = False
     client: bool = False
     remote: bool = False
+    has_routes: bool = False
     inline: bool = False
     missing_files: list[str] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
@@ -397,6 +401,8 @@ def inspect_config(path: Path) -> ConfigInfo:
             info.client = True
         elif directive == "remote":
             info.remote = True
+        elif directive in {"route", "route-ipv6"}:
+            info.has_routes = True
         elif directive == "auth-user-pass":
             info.user_pass = True
         elif directive in FILE_DIRECTIVES and len(tokens) > 1 and tokens[1] != "[inline]":
@@ -534,32 +540,50 @@ def import_alias(path: Path) -> Path:
     return path.parent / f".{path.stem}-{config_key(path)[:8]}{path.suffix}"
 
 
-def import_profile(path: Path, info: ConfigInfo) -> tuple[str, list[str]]:
-    """Import ``path`` into NetworkManager and return its UUID and inline blob files.
-
-    NetworkManager writes inline <ca>/<cert>/<key> blocks to
-    ``<cert dir>/<file basename>-<tag>.pem`` and overwrites existing files, so two
-    profiles named client.ovpn would share whichever key was imported last.
-    Profiles with inline blocks are therefore imported through a uniquely
-    named link placed next to the original, which keeps relative certificate
-    paths valid.
-    """
-    before = set(nm_connections())
-    source = path
-    alias: Path | None = None
-    if info.inline:
-        alias = import_alias(path)
+def source_hash(path: Path) -> str:
+    """Hash the original bytes and each referenced file only when connecting."""
+    digest = hashlib.sha256()
+    files = [path, *(resolve_reference(path.parent, raw) for raw in file_references(path))]
+    for source in dict.fromkeys(files):
         try:
-            alias.unlink(missing_ok=True)
-            alias.symlink_to(path.name)
-            source = alias
-        except OSError:
-            alias = None
+            if source.is_dir():  # crl-verify can point to a live revocation directory.
+                continue
+            if not source.is_file():
+                raise WidgetError(tr("error.readSource", source.name))
+            with source.open("rb") as stream:
+                # Fixed-length digests keep boundaries between binary files unambiguous.
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        except OSError as error:
+            raise WidgetError(tr("error.readSource", source.name)) from error
+    return digest.hexdigest()
+
+
+@contextmanager
+def import_source(path: Path, info: ConfigInfo, *, replacing: bool = False) -> Iterator[Path]:
+    # NetworkManager writes inline blocks to <file basename>-<tag>.pem.
+    # Keep relative paths valid, isolate profiles with the same basename and
+    # never overwrite a working connection's keys while staging an update.
+    if not info.inline:
+        yield path
+        return
+    alias = import_alias(path)
+    if replacing:
+        alias = alias.with_stem(f"{alias.stem}-{os.urandom(8).hex()}")
     try:
-        run(["nmcli", "connection", "import", "type", "openvpn", "file", str(source)])
+        alias.symlink_to(path.name)
+    except OSError as error:
+        raise WidgetError(tr("error.importLink", path.name)) from error
+    try:
+        yield alias
     finally:
-        if alias is not None:
-            alias.unlink(missing_ok=True)
+        alias.unlink(missing_ok=True)
+
+
+def import_profile(path: Path, info: ConfigInfo) -> tuple[str, list[str]]:
+    """Import a new connection and return its UUID and extracted files."""
+    before = set(nm_connections())
+    with import_source(path, info) as source:
+        run(["nmcli", "connection", "import", "type", "openvpn", "file", str(source)])
 
     after = nm_connections()
     imported = [uuid for uuid in after if uuid not in before and after[uuid]["type"] == "vpn"]
@@ -568,26 +592,118 @@ def import_profile(path: Path, info: ConfigInfo) -> tuple[str, list[str]]:
     uuid = imported[0]
 
     blobs: list[str] = []
-    if alias is not None:
-        prefix = f"{alias.stem}-"
+    if info.inline:
+        prefix = f"{source.stem}-"
         blobs = sorted({value for value in nm_vpn_data(uuid).values() if Path(value).name.startswith(prefix)})
     return uuid, blobs
 
 
+def reimport_profile(path: Path, info: ConfigInfo, existing: dict[str, Any], digest: str) -> list[str]:
+    """Use NetworkManager's OpenVPN importer, then update the same UUID in one operation."""
+    try:
+        import gi
+
+        gi.require_version("NM", "1.0")
+        from gi.repository import NM, GLib
+    except (ImportError, ValueError) as error:
+        raise WidgetError(tr("error.importRequires")) from error
+
+    plugin = NM.VpnPluginInfo.list_find_by_service(NM.VpnPluginInfo.list_load(), OPENVPN_SERVICE)
+    if not plugin:
+        raise WidgetError(tr("error.importRequires"))
+    client = NM.Client.new(None)
+    remote = client.get_connection_by_uuid(existing["uuid"])
+    current = remote.get_setting_vpn() if remote else None
+    if not current or current.get_service_type() != OPENVPN_SERVICE:
+        raise WidgetError(tr("error.notImported"))
+
+    blobs = []
+    try:
+        with import_source(path, info, replacing=True) as source:
+            imported = plugin.load_editor_plugin().import_(str(source))
+        vpn = imported.get_setting_vpn()
+        if info.inline:
+            prefix = f"{source.stem}-"
+            blobs = sorted({value for value in vpn.props.data.values() if Path(value).name.startswith(prefix)})
+
+        if source_hash(path) != digest:
+            raise WidgetError(tr("error.changedDuringImport"))
+        # Preserve the connection identity, permissions, DNS, split routing and
+        # manual reconnect settings. The importer supplies VPN data and routes.
+        updated = NM.SimpleConnection.new_clone(remote)
+        vpn.props.persistent = current.get_persistent()
+        vpn.props.timeout = current.get_timeout()
+        updated.add_setting(vpn.duplicate())
+        # Leave manually configured routes alone when the file has never
+        # supplied routes. Also handle removing the last route from the file.
+        if info.has_routes or existing.get("sourceRoutes"):
+            for incoming, target in (
+                (imported.get_setting_ip4_config(), updated.get_setting_ip4_config()),
+                (imported.get_setting_ip6_config(), updated.get_setting_ip6_config()),
+            ):
+                if incoming and target:
+                    target.props.routes = incoming.props.routes
+                elif incoming:
+                    updated.add_setting(incoming.duplicate())
+
+        commit_import(remote, updated)
+    except Exception as error:
+        remove_blobs({"blobs": blobs}, path)
+        if isinstance(error, GLib.Error):
+            raise WidgetError(tr("error.reimportFailed", path.name, error.message)) from error
+        raise
+    return blobs
+
+
+def commit_import(remote: Any, updated: Any) -> None:
+    """Wait for Update2 to accept the replacement before retiring the old files."""
+    from gi.repository import NM, GLib
+
+    loop = GLib.MainLoop()
+    results = []
+
+    def completed(_connection, result):
+        results.append(result)
+        loop.quit()
+
+    settings = updated.to_dbus(NM.ConnectionSerializationFlags.NO_SECRETS)
+    # Refuse to overwrite a concurrent edit made through NetworkManager.
+    args = GLib.Variant("a{sv}", {"version-id": GLib.Variant("t", remote.get_version_id())})
+    remote.update2(settings, NM.SettingsUpdate2Flags.TO_DISK, args, None, completed)
+    loop.run()
+    remote.update2_finish(results[0])
+
+
 def ensure_imported(path: Path, state: dict[str, dict[str, Any]], info: ConfigInfo, fallback_name: str) -> dict[str, Any]:
     key = str(path)
+    digest = source_hash(path)
     connections = nm_connections()
     existing = state.get(key, {})
-    if existing.get("uuid") in connections:
-        return existing
+    uuid = existing.get("uuid")
+    if uuid in connections:
+        if existing.get("sourceHash") == digest:
+            return existing
+        if is_up(connections[uuid]):
+            raise WidgetError(tr("error.reimportActive"))
+        blobs = reimport_profile(path, info, existing, digest)
+    else:
+        uuid, blobs = import_profile(path, info)
+        connection_name = existing.get("name") or unique_connection_name(fallback_name, connections)
+        run(["nmcli", "connection", "modify", "uuid", uuid, "connection.id", connection_name])
+        # A new UUID has no plugin-applied routing changes yet.
+        existing = {k: v for k, v in existing.items() if k != "splitTunnel"}
 
-    uuid, blobs = import_profile(path, info)
-    # A custom name can be assigned before the profile is first imported.
-    connection_name = existing.get("name") or unique_connection_name(fallback_name, connections)
-    run(["nmcli", "connection", "modify", "uuid", uuid, "connection.id", connection_name])
-    state[key] = {**existing, "uuid": uuid, "blobs": blobs}
-    state[key].pop("splitTunnel", None)  # A new UUID has no plugin-applied routing changes yet.
+    state[key] = {**existing, "uuid": uuid, "blobs": blobs, "sourceHash": digest}
+    if info.has_routes:
+        state[key]["sourceRoutes"] = True
+    else:
+        state[key].pop("sourceRoutes", None)
     save_state(state)
+    obsolete = set(existing.get("blobs", [])) - set(blobs)
+    if obsolete:
+        # A profile may now refer directly to a previously extracted file.
+        references = {resolve_reference(path.parent, raw).resolve() for raw in file_references(path)}
+        remove_blobs({"blobs": [raw for raw in obsolete if Path(raw).resolve() not in references]}, path)
     return state[key]
 
 

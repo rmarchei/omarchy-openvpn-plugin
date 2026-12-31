@@ -326,6 +326,154 @@ class ProfileOptionTests(TempDirTestCase):
 
 
 class ImportTests(TempDirTestCase):
+    def test_hash_tracks_profile_bytes_and_binary_references_without_using_timestamps(self):
+        key = self.write("office/client key.p12")
+        key.write_bytes(b"\x00\xff\x01")
+        ca = self.write("shared.crt", "old")
+        path = self.write("office/client.conf", CLIENT + f'pkcs12 "client key.p12"\nca "{ca}"\n')
+        original = module.source_hash(path)
+        path.touch()
+        key.touch()
+        self.assertEqual(module.source_hash(path), original)
+        for item, new in ((path, b"remote vpn.example.com 443\n"), (key, b"\x00\xfe\x01"), (ca, b"new")):
+            with self.subTest(file=item.name):
+                old = item.read_bytes()
+                before = item.stat()
+                item.write_bytes(new)
+                os.utime(item, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertNotEqual(module.source_hash(path), original)
+                item.write_bytes(old)
+        key.unlink()
+        with self.assertRaises(module.WidgetError):
+            module.source_hash(path)
+
+    def test_existing_import_is_refreshed_once_per_change_and_keeps_settings(self):
+        ca = self.write("ca.crt", "v1")
+        path = self.write("office.ovpn", CLIENT + "ca ca.crt\n")
+        record = {"uuid": "u1", "name": "Office", "options": {"autoReconnect": False}, "splitTunnel": True}
+        state = {str(path): record}  # Legacy import with no hash.
+
+        def verify_refresh(count):
+            expected = {**record, "sourceHash": module.source_hash(path), "blobs": []}
+            for _attempt in range(2):
+                result = module.ensure_imported(path, state, module.inspect_config(path), "office")
+                self.assertEqual(result, expected)
+            self.assertEqual(update.call_count, count)
+            self.assertEqual(save.call_count, count)
+
+        with (
+            patch.object(module, "nm_connections", return_value=connection("u1", "Office")),
+            patch.object(module, "reimport_profile", return_value=[]) as update,
+            patch.object(module, "save_state") as save,
+            patch.object(module, "run") as run,
+        ):
+            verify_refresh(1)
+            ca.write_text("v2")
+            verify_refresh(2)
+            path.write_text(CLIENT + "ca ca.crt\ncipher AES-256-GCM\n")
+            verify_refresh(3)
+        run.assert_not_called()
+
+    @unittest.skipUnless(find_spec("gi"), "python-gobject not installed")
+    def test_libnm_reimports_openvpn_settings_offline(self):
+        import gi
+
+        try:
+            gi.require_version("NM", "1.0")
+            from gi.repository import NM, GLib
+        except (ImportError, ValueError):
+            self.skipTest("libnm not installed")
+        plugin = NM.VpnPluginInfo.list_find_by_service(NM.VpnPluginInfo.list_load(), module.OPENVPN_SERVICE)
+        if not plugin:
+            self.skipTest("NetworkManager OpenVPN importer unavailable")
+
+        self.write("ca.crt", "test")
+        path = self.write("work.ovpn", CLIENT + "ca ca.crt\nauth-user-pass\n")
+        original = plugin.load_editor_plugin().import_(str(path))
+        original.normalize()
+        original.get_setting_connection().props.id = "Work VPN"
+        original.get_setting_vpn().props.persistent = True
+        original.get_setting_ip4_config().props.never_default = True
+        old = {"uuid": original.get_uuid()}
+        updates = []
+
+        # Capture the Update2 request without contacting a running system bus.
+        def update(settings, flags, args, _cancel, done):
+            updates.append((settings.unpack(), flags, args.unpack()))
+            GLib.idle_add(done, original, "accepted")
+
+        original.get_version_id = lambda: 7
+        original.update2 = update
+        original.update2_finish = lambda result: self.assertEqual(result, "accepted")
+        path.write_text(path.read_text().replace("1194", "443") + "route 10.1.0.0 255.255.0.0\n")
+        with patch.object(NM.Client, "new") as client:
+            client.return_value.get_connection_by_uuid.return_value = original
+            module.reimport_profile(path, module.inspect_config(path), old, module.source_hash(path))
+            client.return_value.get_connection_by_uuid.assert_called_once_with(old["uuid"])
+        settings, flags, args = updates[0]
+        self.assertEqual(flags, NM.SettingsUpdate2Flags.TO_DISK)
+        self.assertEqual(args, {"version-id": 7})
+        self.assertEqual(settings["connection"]["uuid"], old["uuid"])
+        self.assertEqual(settings["connection"]["id"], "Work VPN")
+        self.assertEqual(settings["vpn"]["data"]["remote"], "vpn.example.com:443")
+        self.assertNotIn("secrets", settings["vpn"])
+        self.assertTrue(settings["vpn"]["persistent"])
+        self.assertTrue(settings["ipv4"]["never-default"])
+        self.assertEqual(settings["ipv4"]["route-data"][0]["dest"], "10.1.0.0")
+
+    def test_failed_update_keeps_old_files_and_retries_before_connecting(self):
+        path = self.write("office.ovpn", CLIENT)
+        prefix = module.import_alias(path).stem
+        old = self.write(f"certs/{prefix}-ca.pem", "old")
+        new = self.write(f"certs/{prefix}-new-ca.pem", "new")
+        record = {"uuid": "u1", "sourceHash": "stale", "blobs": [str(old)]}
+        state = {str(path): record.copy()}
+        args = module.parser().parse_args(["connect", "--config", str(path)])
+        with (
+            patch.object(module, "load_state", return_value=state),
+            patch.object(module, "nm_connections", return_value=connection("u1", "Office")),
+            patch.object(module, "reimport_profile", side_effect=[module.WidgetError("rejected"), [str(new)]]),
+            patch.object(module, "save_state") as save,
+            patch.object(module, "run") as run,
+        ):
+            with self.assertRaisesRegex(module.WidgetError, "rejected"):
+                module.command_connect(args)
+            self.assertEqual(state[str(path)], record)
+            self.assertTrue(old.exists())
+            save.assert_not_called()
+            run.assert_not_called()
+            with patch("sys.stdout", io.StringIO()), self.assertRaises(SystemExit):
+                module.command_connect(args)
+            save.assert_called_once_with(state)
+            run.assert_called_once_with(["nmcli", "connection", "up", "uuid", "u1"])
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertEqual(state[str(path)]["sourceHash"], module.source_hash(path))
+
+    def test_active_import_is_never_replaced(self):
+        path = self.write("office.ovpn", CLIENT)
+        with (
+            patch.object(module, "nm_connections", return_value=connection("u1", "Office", "activated")),
+            patch.object(module, "reimport_profile") as update,
+            self.assertRaisesRegex(module.WidgetError, "Disconnect"),
+        ):
+            module.ensure_imported(path, {str(path): {"uuid": "u1"}}, module.inspect_config(path), "office")
+        update.assert_not_called()
+
+    def test_staged_inline_files_have_a_separate_basename_even_on_failure(self):
+        path = self.write("office/client.ovpn", CLIENT + "<ca>\nexample\n</ca>\n")
+        info = module.inspect_config(path)
+        first = module.import_alias(path)
+        with self.assertRaisesRegex(module.WidgetError, "failed"), module.import_source(path, info, replacing=True) as staged:
+            self.assertNotEqual(staged, first)
+            self.assertEqual(staged.resolve(), path)
+            raise module.WidgetError("failed")
+        self.assertFalse(staged.is_symlink())
+        first.write_text("unrelated file")
+        with self.assertRaises(module.WidgetError), module.import_source(path, info):
+            self.fail("An unrelated file should block the link")
+        self.assertEqual(first.read_text(), "unrelated file")
+
     def test_import_keeps_name_and_options_assigned_before_first_connection(self):
         path = self.write("office.ovpn", CLIENT)
         settings = {"name": "Main office", "options": {"splitTunnel": True, "autoReconnect": False}}
@@ -339,7 +487,7 @@ class ImportTests(TempDirTestCase):
         ):
             record = module.ensure_imported(path, state, module.inspect_config(path), "office")
 
-        self.assertEqual(record, {**settings, "uuid": "vpn-uuid", "blobs": []})
+        self.assertEqual(record, {**settings, "uuid": "vpn-uuid", "blobs": [], "sourceHash": module.source_hash(path)})
         self.assertEqual(
             run.call_args_list,
             [
@@ -386,6 +534,9 @@ class ImportTests(TempDirTestCase):
 
 
 class ConnectTests(TempDirTestCase):
+    def imported(self, path, uuid="u1", **fields):
+        return {"uuid": uuid, "sourceHash": module.source_hash(path), **fields}
+
     def connect(self, path, state, secrets, *options, persistent="no"):
         written = {}
 
@@ -411,7 +562,7 @@ class ConnectTests(TempDirTestCase):
 
     def test_certificate_without_secrets_connects_without_passwd_file(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, result = self.connect(path, {str(path): {"uuid": "u1"}}, {})
+        run, written, result = self.connect(path, {str(path): self.imported(path)}, {})
         self.assertTrue(result["ok"])
         self.assertEqual(run.call_args_list, [call(["nmcli", "connection", "up", "uuid", "u1"])])
         self.assertEqual(written, {})
@@ -419,7 +570,7 @@ class ConnectTests(TempDirTestCase):
     def test_password_and_passphrase_are_passed_through_passwd_file(self):
         path = self.write("c.ovpn", CLIENT + "auth-user-pass\n<cert>\nC\n</cert>\n<key>\n" + ENCRYPTED_PEM + "</key>\n")
         secrets = {"username": "alice", "password": "p w\\", "cert-pass": "key pass"}
-        run, written, result = self.connect(path, {str(path): {"uuid": "u1"}}, secrets)
+        run, written, result = self.connect(path, {str(path): self.imported(path)}, secrets)
         self.assertTrue(result["ok"])
         self.assertEqual(written["lines"], "vpn.secrets.password:p\\040w\\134\nvpn.secrets.cert-pass:key\\040pass\n")
         commands = [entry.args[0] for entry in run.call_args_list]
@@ -437,8 +588,8 @@ class ConnectTests(TempDirTestCase):
         work = self.write("work.ovpn", CLIENT)
         travel = self.write("travel.ovpn", CLIENT)
         state = {
-            str(work): {"uuid": "u1", "options": {"splitTunnel": True, "autoReconnect": False}},
-            str(travel): {"uuid": "u2", "options": {"splitTunnel": False, "autoReconnect": True}},
+            str(work): self.imported(work, options={"splitTunnel": True, "autoReconnect": False}),
+            str(travel): self.imported(travel, uuid="u2", options={"splitTunnel": False, "autoReconnect": True}),
         }
         run, _, _ = self.connect(work, state, {}, "--auto-reconnect")
         self.assertEqual(
@@ -461,16 +612,16 @@ class ConnectTests(TempDirTestCase):
 
     def test_inherited_option_tracks_the_widget_while_an_override_stays_fixed(self):
         path = self.write("office.ovpn", CLIENT)
-        state = {str(path): {"uuid": "u1", "options": {"autoReconnect": False}}}
+        state = {str(path): self.imported(path, options={"autoReconnect": False})}
         run, _, _ = self.connect(path, state, {}, "--auto-reconnect", "--split-tunnel")
         self.assertEqual(run.call_args_list[0].args[0][-4:], ["ipv4.never-default", "yes", "ipv6.never-default", "yes"])
         run, _, _ = self.connect(path, state, {}, "--auto-reconnect")
         self.assertEqual(run.call_args_list[0].args[0][-4:], ["ipv4.never-default", "no", "ipv6.never-default", "no"])
-        self.assertEqual(state[str(path)], {"uuid": "u1", "options": {"autoReconnect": False}})
+        self.assertEqual(state[str(path)], self.imported(path, options={"autoReconnect": False}))
 
     def test_auto_reconnect_applies_only_to_the_active_session(self):
         path = self.write("c.ovpn", CLIENT)
-        run, written, result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--auto-reconnect")
+        run, written, result = self.connect(path, {str(path): self.imported(path)}, {}, "--auto-reconnect")
         self.assertTrue(result["ok"])
         self.assertEqual(
             run.call_args_list,
@@ -485,13 +636,13 @@ class ConnectTests(TempDirTestCase):
 
     def test_auto_reconnect_preserves_a_manually_persistent_profile(self):
         path = self.write("c.ovpn", CLIENT)
-        run, _written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--auto-reconnect", persistent="yes")
+        run, _written, _result = self.connect(path, {str(path): self.imported(path)}, {}, "--auto-reconnect", persistent="yes")
         self.assertEqual(len(run.call_args_list), 2)
         self.assertEqual(run.call_args_list[-1], call(["nmcli", "connection", "up", "uuid", "u1"]))
 
     def test_early_cancel_does_not_disconnect_other_profiles(self):
         path = self.write("c.ovpn", CLIENT)
-        state = {str(path): {"uuid": "u1"}, "other": {"uuid": "u2"}}
+        state = {str(path): self.imported(path), "other": {"uuid": "u2"}}
         with patch.object(module, "cancel_requested", return_value=True):
             run, _, result = self.connect(path, state, {}, "--cancellable", "--exclusive")
         self.assertTrue(result["cancelled"])
@@ -520,7 +671,7 @@ class ConnectTests(TempDirTestCase):
         activating = connection("u1", "Example", "activating")
         with (
             patch.object(module, "secret_lookup", side_effect=["alice", "password"]),
-            patch.object(module, "load_state", return_value={str(path): {"uuid": "u1"}}),
+            patch.object(module, "load_state", return_value={str(path): self.imported(path)}),
             patch.object(module, "nm_connections", side_effect=[inactive, inactive, activating]),
             patch.object(module, "run", side_effect=fake_run) as run,
             patch.object(module, "cancel_requested", side_effect=started.is_set),
@@ -546,7 +697,7 @@ class ConnectTests(TempDirTestCase):
         args = module.parser().parse_args(["connect", "--config", str(path), "--auto-reconnect", "--split-tunnel"])
         with (
             patch.object(module, "secret_lookup", side_effect=["alice", "password"]),
-            patch.object(module, "load_state", return_value={str(path): {"uuid": "u1"}}),
+            patch.object(module, "load_state", return_value={str(path): self.imported(path)}),
             patch.object(module, "save_state") as save_state,
             patch.object(module, "nm_connections", return_value=connection("u1", "OpenVPN · c")),
             patch.object(
@@ -557,7 +708,7 @@ class ConnectTests(TempDirTestCase):
             module.command_connect(args)
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertIn("ipv4.never-default", commands[1])
-        save_state.assert_called_once_with({str(path): {"uuid": "u1", "splitTunnel": True}})
+        save_state.assert_called_once_with({str(path): self.imported(path, splitTunnel=True)})
         self.assertFalse(Path(commands[2][commands[2].index("passwd-file") + 1]).exists())
         self.assertEqual(commands[-1], ["nmcli", "connection", "modify", "uuid", "u1", "vpn.persistent", "no", "vpn.user-name", ""])
         self.assertFalse(run.call_args.kwargs["check"])
@@ -565,39 +716,39 @@ class ConnectTests(TempDirTestCase):
     def test_exclusive_connect_stops_other_managed_profiles_first(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
         other = str(self.root / "other.ovpn")
-        run, _written, result = self.connect(path, {str(path): {"uuid": "u1"}, other: {"uuid": "u2"}}, {}, "--exclusive")
+        run, _written, result = self.connect(path, {str(path): self.imported(path), other: {"uuid": "u2"}}, {}, "--exclusive")
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertEqual(commands, [["nmcli", "connection", "down", "uuid", "u2"], ["nmcli", "connection", "up", "uuid", "u1"]])
         self.assertIn("disconnected Other", result["message"])
 
     def test_split_tunnel_keeps_the_vpn_off_the_default_route(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--split-tunnel")
+        run, written, _result = self.connect(path, {str(path): self.imported(path)}, {}, "--split-tunnel")
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertEqual(
             commands[0],
             ["nmcli", "connection", "modify", "uuid", "u1", "ipv4.never-default", "yes", "ipv6.never-default", "yes"],
         )
-        self.assertEqual([json.loads(state) for state in written["states"]], [{str(path): {"uuid": "u1", "splitTunnel": True}}])
+        self.assertEqual([json.loads(state) for state in written["states"]], [{str(path): self.imported(path, splitTunnel=True)}])
 
     def test_split_tunnel_already_applied_does_not_rewrite_state(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1", "splitTunnel": True}}, {}, "--split-tunnel")
+        run, written, _result = self.connect(path, {str(path): self.imported(path, splitTunnel=True)}, {}, "--split-tunnel")
         self.assertIn("ipv4.never-default", run.call_args_list[0].args[0])
         self.assertNotIn("states", written)
 
     def test_turning_split_tunnel_off_restores_only_profiles_it_changed(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1", "splitTunnel": True}}, {})
+        run, written, _result = self.connect(path, {str(path): self.imported(path, splitTunnel=True)}, {})
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertEqual(
             commands[0],
             ["nmcli", "connection", "modify", "uuid", "u1", "ipv4.never-default", "no", "ipv6.never-default", "no"],
         )
-        self.assertEqual([json.loads(state) for state in written["states"]], [{str(path): {"uuid": "u1"}}])
+        self.assertEqual([json.loads(state) for state in written["states"]], [{str(path): self.imported(path)}])
 
         # A profile the plugin never split is left to whatever the user chose.
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {})
+        run, written, _result = self.connect(path, {str(path): self.imported(path)}, {})
         self.assertEqual(run.call_args_list, [call(["nmcli", "connection", "up", "uuid", "u1"])])
         self.assertNotIn("states", written)
 

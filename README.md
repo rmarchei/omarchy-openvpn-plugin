@@ -24,7 +24,7 @@ An [Omarchy](https://omarchy.org/) bar widget that manages multiple OpenVPN prof
 - **Safe inline certificate imports.** NetworkManager writes inline certificates to `~/.local/share/networkmanagement/certificates/nm-openvpn/<file name>-<tag>.pem` and overwrites what is already there, so two profiles both named `client.ovpn` would end up sharing one key. This plugin imports such profiles under a unique name, and **Delete** removes the extracted key files.
 - **Add profiles from the panel.** Pick an `.ovpn`/`.conf` file or a `.zip` bundle in the desktop file chooser and the plugin copies it into your profile directory, along with any certificate files the profile references.
 - **Live details for connected profiles.** Download and upload rate, totals for the session, tunnel IP, server, and how long it has been connected, including for connections started outside the plugin. Traffic is sampled once a second, only while the panel is open.
-- Imports a profile into NetworkManager only when you first use it.
+- **Automatic reimport.** Edit a profile or rotate a certificate in the profile directory. The widget picks up the changes the next time you connect.
 - Custom display names, keyring-backed credentials, and themed Omarchy UI.
 
 ## Security
@@ -38,7 +38,7 @@ Passwords and private key passphrases are never stored in `shell.json`, the plug
 - Refreshing only reads keyring item *attributes*, so a locked keyring does not prompt until you actually connect.
 - The profile directory is created automatically (`0700`). On every refresh, the directory, each profile, the certificate and key files it references inside the directory, and the folders holding them lose group and other access. Owner permissions are kept, so helper scripts stay executable. Files you don't own, symlinks, and anything outside the directory are left alone.
 
-The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. It holds profile paths, NetworkManager UUIDs, custom display names, per-profile options, and the paths of certificate files NetworkManager extracted.
+The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. It holds profile paths, NetworkManager UUIDs, custom display names, per-profile options, import hashes, routing flags, and the paths of certificate files NetworkManager extracted.
 
 ## What you need
 
@@ -47,7 +47,7 @@ The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. I
 - NetworkManager, running (`systemctl is-active NetworkManager`)
 - `openvpn` and `networkmanager-openvpn`
 - `libsecret` (for `secret-tool`) and a running Secret Service provider such as GNOME Keyring for profiles that use a password or an encrypted key.
-- `python-gobject` and `xdg-desktop-portal-gtk`, for the **Add profile** file chooser. Both ship with Omarchy.
+- `python-gobject` for profile updates and the **Add profile** file chooser, plus `xdg-desktop-portal-gtk` for the chooser. Both ship with Omarchy.
 
 ## Installation
 
@@ -120,6 +120,14 @@ The shield in the bar and panel header shows a check mark when at least one VPN 
 
 Middle-click the bar icon, or press `r` in the panel, to refresh.
 
+### Updating profiles
+
+Replace the `.ovpn`, `.conf`, or referenced certificate and key files **in the profile directory**. If you used **Add profile**, edit the copy there. Your original download is separate.
+
+When you connect from the widget, it compares a SHA-256 hash of the profile and its referenced files with the last import. A change triggers an in-place NetworkManager update. Your connection UUID, name, keyring entries, and profile options stay the same. An active session keeps running until you disconnect.
+
+Profiles imported before 0.4.0 refresh once on their next connection because they have no saved hash. Keep VPN settings and any profile-supplied static routes in the source file, since reimport replaces those values. If an update fails, the widget reports the error and retries the import the next time you connect.
+
 ### Profile actions
 
 | Action | When |
@@ -186,7 +194,7 @@ omarchy plugin validate .
 scripts/lint-qml
 ```
 
-CI runs the backend tests on Python 3.14 and 3.15 and checks linting and formatting with Ruff. A separate Arch Linux job validates the plugin and runs `qmllint` with Quickshell and Omarchy 4.6.3. QML syntax and import errors fail the job. Other warnings remain visible in the log.
+CI runs the backend tests on Python 3.14 and 3.15 and checks linting and formatting with Ruff. An Arch Linux job tests the NetworkManager OpenVPN importer offline, validates the plugin, and runs `qmllint` with Quickshell and Omarchy 4.6.3. QML syntax and import errors fail the job. Other warnings remain visible in the log.
 
 Locally, `scripts/lint-qml` uses the Omarchy modules in `/usr/share/omarchy` by default. Set `OMARCHY_PATH` to the root of an Omarchy checkout to use that version.
 

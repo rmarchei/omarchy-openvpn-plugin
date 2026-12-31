@@ -10,6 +10,7 @@ Inspired by and based on [debba/omarchy-openvpn-widget](https://github.com/debba
 
 - **Multiple profiles.** Discovers `.ovpn` and `.conf` files in a directory and in its immediate subfolders (`~/.config/openvpn/office/client.ovpn`). A profile named generically, like `client.ovpn`, takes its folder's name.
 - **Several connections at once, or one at a time.** By default, connecting a profile disconnects the others. Turn off **One connection at a time** to keep several connected. The panel header lists every active profile and offers **Disconnect all**.
+- **Automatic reconnect.** By default, NetworkManager tries to keep your VPN connected when you switch Wi-Fi networks or briefly lose connectivity. A manual disconnect ends the session.
 - **Certificate authentication.** Each profile's auth type is detected from its file:
 
   | Profile contains | Asks for |
@@ -141,7 +142,14 @@ omarchy-shell rmarchei.openvpn disconnectAll
 | `configDirectory` | `~/.config/openvpn` | Directory containing OpenVPN profiles (scanned one folder deep) |
 | `refreshIntervalSec` | `10` | Connection-state refresh interval in seconds |
 | `singleConnection` | `true` | Disconnect other profiles before connecting a new one |
+| `autoReconnect` | `true` | Try to recover the current VPN session after a network change or outage |
 | `splitTunnel` | `false` | Route only the networks the VPN pushes through it, instead of all traffic |
+
+**Reconnect automatically** takes effect the next time you connect from the
+widget. It enables NetworkManager's [`vpn.persistent`](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nm-settings-nmcli.html#vpn.persistent)
+for that session and preserves the profile's own setting. Turning the option
+off leaves recovery up to the profile. The widget never starts a VPN at login
+or retries a failed sign-in. If the VPN session ends, connect again manually.
 
 NetworkManager makes an OpenVPN connection the default route, and its DNS the
 default resolver, unless the profile says otherwise, even when the server only

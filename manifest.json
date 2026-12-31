@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "rmarchei.openvpn",
   "name": "OpenVPN Profiles",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "rmarchei",
   "license": "MIT",
   "description": "Manage multiple NetworkManager OpenVPN profiles from the Omarchy bar, with password, certificate, and certificate + password authentication backed by the system keyring.",
@@ -20,6 +20,7 @@
       "configDirectory": "~/.config/openvpn",
       "refreshIntervalSec": 10,
       "singleConnection": true,
+      "autoReconnect": true,
       "splitTunnel": false
     },
     "schema": [
@@ -44,6 +45,13 @@
         "type": "boolean",
         "label": "One connection at a time",
         "description": "Disconnect other OpenVPN profiles before connecting a new one. Turn off to keep several profiles connected at once.",
+        "defaultValue": true
+      },
+      {
+        "key": "autoReconnect",
+        "type": "boolean",
+        "label": "Reconnect automatically",
+        "description": "Let NetworkManager try to recover the VPN after a network change or outage. Applies on the next connect. Disconnecting manually ends the session.",
         "defaultValue": true
       },
       {

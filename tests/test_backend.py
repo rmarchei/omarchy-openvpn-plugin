@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
@@ -291,19 +292,15 @@ class ImportTests(TempDirTestCase):
 
 
 class ConnectTests(TempDirTestCase):
-    def connect(self, path, state, secrets, exclusive=False, split_tunnel=False):
+    def connect(self, path, state, secrets, *options, persistent="no"):
         written = {}
 
         def fake_run(command, **_kwargs):
             if "passwd-file" in command:
                 written["lines"] = Path(command[command.index("passwd-file") + 1]).read_text()
-            return type("Result", (), {"stdout": "", "returncode": 0})()
+            return CompletedProcess(command, 0, stdout=persistent + "\n" if "--get-values" in command else "")
 
-        args = type(
-            "Args",
-            (),
-            {"config": str(path), "config_dir": str(self.root), "exclusive": exclusive, "split_tunnel": split_tunnel},
-        )()
+        args = module.parser().parse_args(["connect", "--config", str(path), "--config-dir", str(self.root), *options])
         with (
             patch.object(module, "secret_lookup", side_effect=lambda _path, name: secrets.get(name, "")),
             patch.object(module, "load_state", return_value=state),
@@ -332,23 +329,69 @@ class ConnectTests(TempDirTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(written["lines"], "vpn.secrets.password:p\\040w\\134\nvpn.secrets.cert-pass:key\\040pass\n")
         commands = [entry.args[0] for entry in run.call_args_list]
-        self.assertEqual(
-            commands[0],
-            ["nmcli", "connection", "modify", "uuid", "u1", "vpn.user-name", "alice", "+vpn.data", "password-flags=2, cert-pass-flags=2"],
-        )
+        self.assertEqual(commands[0][:6], ["nmcli", "connection", "modify", "--temporary", "uuid", "u1"])
+        self.assertEqual(commands[0][6:], ["vpn.user-name", "alice", "+vpn.data", "password-flags=2, cert-pass-flags=2"])
         self.assertEqual(commands[-1], ["nmcli", "connection", "modify", "uuid", "u1", "vpn.user-name", ""])
+
+    def test_auto_reconnect_is_enabled_by_default_in_the_widget(self):
+        widget = json.loads((BACKEND.parents[1] / "manifest.json").read_text())["barWidget"]
+        setting = next(item for item in widget["schema"] if item["key"] == "autoReconnect")
+        self.assertIs(widget["defaults"]["autoReconnect"], True)
+        self.assertIs(setting["defaultValue"], True)
+
+    def test_auto_reconnect_applies_only_to_the_active_session(self):
+        path = self.write("c.ovpn", CLIENT)
+        run, written, result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--auto-reconnect")
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            run.call_args_list,
+            [
+                call(["env", "LC_ALL=C", "nmcli", "--get-values", "vpn.persistent", "connection", "show", "uuid", "u1"]),
+                call(["nmcli", "connection", "modify", "--temporary", "uuid", "u1", "vpn.persistent", "yes"]),
+                call(["nmcli", "connection", "up", "uuid", "u1"]),
+                call(["nmcli", "connection", "modify", "uuid", "u1", "vpn.persistent", "no"], check=True),
+            ],
+        )
+        self.assertEqual(written, {})
+
+    def test_auto_reconnect_preserves_a_manually_persistent_profile(self):
+        path = self.write("c.ovpn", CLIENT)
+        run, _written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--auto-reconnect", persistent="yes")
+        self.assertEqual(len(run.call_args_list), 2)
+        self.assertEqual(run.call_args_list[-1], call(["nmcli", "connection", "up", "uuid", "u1"]))
+
+    def test_failed_activation_restores_persistence_and_clears_credentials(self):
+        path = self.write("c.ovpn", CLIENT + "auth-user-pass\n")
+        args = module.parser().parse_args(["connect", "--config", str(path), "--auto-reconnect", "--split-tunnel"])
+        with (
+            patch.object(module, "secret_lookup", side_effect=["alice", "password"]),
+            patch.object(module, "load_state", return_value={str(path): {"uuid": "u1"}}),
+            patch.object(module, "save_state") as save_state,
+            patch.object(module, "nm_connections", return_value=connection("u1", "OpenVPN · c")),
+            patch.object(
+                module, "run", side_effect=[CompletedProcess([], 0, stdout="no\n"), None, module.WidgetError("failed"), None]
+            ) as run,
+            self.assertRaisesRegex(module.WidgetError, "failed"),
+        ):
+            module.command_connect(args)
+        commands = [entry.args[0] for entry in run.call_args_list]
+        self.assertIn("ipv4.never-default", commands[1])
+        save_state.assert_called_once_with({str(path): {"uuid": "u1", "splitTunnel": True}})
+        self.assertFalse(Path(commands[2][commands[2].index("passwd-file") + 1]).exists())
+        self.assertEqual(commands[-1], ["nmcli", "connection", "modify", "uuid", "u1", "vpn.persistent", "no", "vpn.user-name", ""])
+        self.assertFalse(run.call_args.kwargs["check"])
 
     def test_exclusive_connect_stops_other_managed_profiles_first(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
         other = str(self.root / "other.ovpn")
-        run, _written, result = self.connect(path, {str(path): {"uuid": "u1"}, other: {"uuid": "u2"}}, {}, exclusive=True)
+        run, _written, result = self.connect(path, {str(path): {"uuid": "u1"}, other: {"uuid": "u2"}}, {}, "--exclusive")
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertEqual(commands, [["nmcli", "connection", "down", "uuid", "u2"], ["nmcli", "connection", "up", "uuid", "u1"]])
         self.assertIn("disconnected Other", result["message"])
 
     def test_split_tunnel_keeps_the_vpn_off_the_default_route(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, split_tunnel=True)
+        run, written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--split-tunnel")
         commands = [entry.args[0] for entry in run.call_args_list]
         self.assertEqual(
             commands[0],
@@ -358,7 +401,7 @@ class ConnectTests(TempDirTestCase):
 
     def test_split_tunnel_already_applied_does_not_rewrite_state(self):
         path = self.write("c.ovpn", CLIENT + "<cert>\nC\n</cert>\n<key>\n" + PLAIN_PEM + "</key>\n")
-        run, written, _result = self.connect(path, {str(path): {"uuid": "u1", "splitTunnel": True}}, {}, split_tunnel=True)
+        run, written, _result = self.connect(path, {str(path): {"uuid": "u1", "splitTunnel": True}}, {}, "--split-tunnel")
         self.assertIn("ipv4.never-default", run.call_args_list[0].args[0])
         self.assertNotIn("states", written)
 

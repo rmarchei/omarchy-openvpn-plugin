@@ -679,11 +679,19 @@ def command_connect(args: argparse.Namespace) -> None:
     name = display_name(path, state.get(str(path), {}), args.config_dir)
     record = ensure_imported(path, state, info, name)
     uuid = record["uuid"]
-    stopped = disconnect_managed(state, keep=path) if args.exclusive else []
 
     modify = []
+    restore = []
+    if args.auto_reconnect:
+        # NetworkManager snapshots vpn.persistent at activation. Leave a
+        # profile that already has it enabled alone. nmcli localizes yes/no.
+        persistent = run(["env", "LC_ALL=C", "nmcli", "--get-values", "vpn.persistent", "connection", "show", "uuid", uuid])
+        if persistent.stdout.strip() == "no":
+            modify += ["vpn.persistent", "yes"]
+            restore += ["vpn.persistent", "no"]
     if "username" in secrets:
         modify += ["vpn.user-name", secrets["username"]]
+        restore += ["vpn.user-name", ""]
     flags = [f"{name}-flags={SECRET_FLAG_NOT_SAVED}" for name in required if name != "username"]
     if flags:
         # Imports only mark secrets agent-owned when they can tell a key is
@@ -701,13 +709,18 @@ def command_connect(args: argparse.Namespace) -> None:
     elif record.pop("splitTunnel", False):
         modify += ["ipv4.never-default", "no", "ipv6.never-default", "no"]
         split_changed = True
+
+    stopped = disconnect_managed(state, keep=path) if args.exclusive else []
     if modify:
-        run(["nmcli", "connection", "modify", "uuid", uuid, *modify])
-    if split_changed:
-        save_state(state)
+        # Keep session overrides in memory. The restore below commits the
+        # remaining settings (secret flags and routing) to the saved profile.
+        options = ["--temporary"] if restore else []
+        run(["nmcli", "connection", "modify", *options, "uuid", uuid, *modify])
 
     password_file = ""
     try:
+        if split_changed:
+            save_state(state)
         command = ["nmcli", "connection", "up", "uuid", uuid]
         lines = [f"vpn.secrets.{name}:{escape_secret(value)}\n" for name, value in secrets.items() if name != "username"]
         if lines:
@@ -718,13 +731,11 @@ def command_connect(args: argparse.Namespace) -> None:
             command += ["passwd-file", password_file]
         run(command)
     finally:
-        # The username is persisted only long enough to activate the profile.
-        # The active connection keeps its own snapshot; the saved profile goes
-        # back to having every credential exclusively in Secret Service.
-        if "username" in secrets:
-            run(["nmcli", "connection", "modify", "uuid", uuid, "vpn.user-name", ""], check=False)
         if password_file:
             Path(password_file).unlink(missing_ok=True)
+        if restore:
+            # Report a failed restore without masking an activation error.
+            run(["nmcli", "connection", "modify", "uuid", uuid, *restore], check=sys.exception() is None)
 
     message = f"Connected to {name}"
     if stopped:
@@ -1108,6 +1119,11 @@ def parser() -> argparse.ArgumentParser:
                 "--exclusive",
                 action="store_true",
                 help="disconnect other profiles managed by the plugin first",
+            )
+            action_parser.add_argument(
+                "--auto-reconnect",
+                action="store_true",
+                help="let NetworkManager keep this VPN session across network changes and outages",
             )
             action_parser.add_argument(
                 "--split-tunnel",

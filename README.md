@@ -59,7 +59,7 @@ omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enab
 
 Open the panel from the bar or a keyboard shortcut. It checks for missing packages and lists them above **Install packages…**. Click the button or press `r` to open a floating terminal. Choose **Install** to let `omarchy pkg add` install only the missing packages. You may be asked for your password.
 
-The widget checks again after installation and enables **Add profile** when setup is complete. If the check fails, click **Retry check**. If you cancel installation, reopen the panel to try again. Only one setup prompt can run at a time.
+The widget checks again after installation and enables **Add profile** when setup is complete. If the check fails, click **Retry check** or press `r` to check again. You’ll see any missing packages in the panel before opening a terminal. If you cancel installation, reopen the panel to try again. Only one setup prompt can run at a time.
 
 For a single terminal command that installs OpenVPN support on a standard Omarchy system before enabling the widget, use this instead.
 

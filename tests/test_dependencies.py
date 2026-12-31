@@ -1,5 +1,6 @@
 """Exercise package setup without changing the machine or the running shell."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import select
@@ -81,7 +82,8 @@ class DependencyTests(unittest.TestCase):
         self.assertNotIn("pkg add", self.log.read_text())
         self.assertEqual(self.run_script(HELPER, "check").returncode, 0)
 
-    def test_second_setup_is_blocked_while_first_prompt_is_open(self):
+    @contextmanager
+    def open_setup_prompt(self):
         self.missing("networkmanager-vpn-plugin-openvpn")
         self.stub("gum", 'echo ready >&2; read -r answer; test "$answer" = yes')
         with subprocess.Popen(
@@ -90,14 +92,44 @@ class DependencyTests(unittest.TestCase):
             try:
                 self.assertTrue(select.select([first.stderr], [], [], 5)[0])
                 self.assertEqual(first.stderr.readline().strip(), "ready")
-                self.assertEqual(self.run_script(HELPER, "check").returncode, 75)
-                self.assertEqual(self.run_script(HELPER, "setup").returncode, 130)
-                self.assertEqual(self.log.read_text(), "")
+                yield
             finally:
                 first.communicate("yes\n", timeout=5)
         self.assertEqual(first.returncode, 0)
+
+    def test_second_setup_is_blocked_while_first_prompt_is_open(self):
+        with self.open_setup_prompt():
+            self.assertEqual(self.run_script(HELPER, "check").returncode, 75)
+            self.assertEqual(self.run_script(HELPER, "setup").returncode, 130)
+            self.assertEqual(self.log.read_text(), "")
         self.assertEqual(self.log.read_text().splitlines(), ["pkg add networkmanager-vpn-plugin-openvpn", "rmarchei.openvpn refresh"])
         self.assertEqual(self.run_script(HELPER, "check").returncode, 0)
+
+    def test_busy_setup_stops_install_and_replace_before_changing_files(self):
+        destination = self.home / ".config/omarchy/plugins/rmarchei.openvpn"
+        with self.open_setup_prompt():
+            fresh = self.run_script(ROOT / "install.sh")
+            self.assertEqual(fresh.returncode, 75)
+            self.assertIn("Package setup is already in progress.", fresh.stderr)
+            self.assertFalse(destination.exists())
+
+            destination.mkdir(parents=True)
+            manifest = destination / "manifest.json"
+            manifest.write_text("{}")
+            replace = self.run_script(ROOT / "install.sh", "--replace")
+            self.assertEqual(replace.returncode, 75)
+            self.assertEqual(replace.stderr, fresh.stderr)
+            self.assertEqual(manifest.read_text(), "{}")
+            self.assertEqual(self.log.read_text(), "")
+
+    def test_busy_setup_warns_but_allows_update_and_restart(self):
+        self.assertEqual(self.run_script(ROOT / "install.sh").returncode, 0)
+        self.log.write_text("")
+        with self.open_setup_prompt():
+            update = self.run_script(ROOT / "install.sh", "--update", "--restart")
+            self.assertEqual(update.returncode, 0)
+            self.assertIn("Package setup is already in progress.", update.stderr)
+            self.assertEqual(self.log.read_text().splitlines(), ["shell rescanPlugins", "restart shell"])
 
     def test_setup_prompt_uses_language_and_english_fallback(self):
         self.missing("openvpn")

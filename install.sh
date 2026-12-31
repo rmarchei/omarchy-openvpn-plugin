@@ -30,6 +30,21 @@ PLUGIN_ID="rmarchei.openvpn"
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 DESTINATION="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
 
+check_packages() {
+  local status
+  "$SOURCE_DIR/scripts/openvpn-dependencies" check || {
+    status=$?
+    if (( status == 75 )); then
+      echo "Package setup is already in progress." >&2
+    elif [[ $MODE == update ]]; then
+      echo "Could not check installed packages. Open OpenVPN Profiles to retry." >&2
+    else
+      echo "Could not check installed packages." >&2
+    fi
+    return "$status"
+  }
+}
+
 copy_plugin_files() {
   local file
   mkdir -p -- "$DESTINATION/scripts" "$DESTINATION/i18n"
@@ -74,14 +89,8 @@ if [[ $MODE == update ]]; then
   fi
   omarchy plugin validate "$DESTINATION"
   omarchy-shell shell rescanPlugins 2>/dev/null || true
-  if missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check); then
-    if [[ -n $missing ]]; then
-      echo "Open OpenVPN Profiles to install missing packages: $missing"
-    fi
-  elif [[ $? == 75 ]]; then
-    echo "Package setup is already in progress." >&2
-  else
-    echo "Could not check installed packages. Open OpenVPN Profiles to retry." >&2
+  if missing=$(check_packages) && [[ -n $missing ]]; then
+    echo "Open OpenVPN Profiles to install missing packages: $missing"
   fi
   echo "OpenVPN Profiles updated in place."
   finish
@@ -93,7 +102,7 @@ if (( ! SAME_DIR )) && [[ -e "$DESTINATION" || -L "$DESTINATION" ]] && [[ $MODE 
   exit 1
 fi
 
-missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check)
+missing=$(check_packages)
 if [[ -n $missing ]]; then
   echo "Installing OpenVPN and NetworkManager integration..."
   read -r -a packages <<<"$missing"

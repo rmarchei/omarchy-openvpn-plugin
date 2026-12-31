@@ -49,7 +49,7 @@ Panel {
   property bool setupBusy: false
   property bool installRequested: false
   readonly property bool showSetup: !packagesChecked || packageCheckFailed || setupBusy || missingPackages !== ""
-  // Keep the connection status available if only the file chooser or editor is missing.
+  // Keep the connection status available when only the file chooser is missing.
   readonly property bool missingBackend: missingPackages.split(" ").some(name => ["python", "networkmanager", "libsecret"].includes(name))
   readonly property bool canAddProfile: !showSetup && !packageCheck.running && !pickProcess.running && !actionProcess.running
   readonly property bool showEmptyState: !showSetup && profiles.length === 0 && shownError === ""
@@ -92,6 +92,11 @@ Panel {
     } catch (error) {
       return { ok: false, error: strings.t("error.invalidData") }
     }
+  }
+
+  function refreshFromPanel() {
+    // Show missing packages before offering to install them, even after a failed check.
+    refresh(true, missingPackages !== "")
   }
 
   function refresh(checkPackages, installIfMissing) {
@@ -391,7 +396,7 @@ Panel {
       root.packageCheckFailed = exitCode !== 0 && !root.setupBusy
       root.missingPackages = exitCode === 0 ? packageOutput.text.trim() : ""
       root.packagesChecked = true
-      // Only the install button or an explicit keyboard retry can launch setup.
+      // Only the install button or R with missing packages listed can launch setup.
       if (install && root.missingPackages !== "") {
         root.close()
         Util.execArgv(["omarchy-launch-floating-terminal-with-presentation",
@@ -574,7 +579,7 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
         if (text === "r" || text === "R") {
-          root.refresh(true, root.missingPackages !== "" || root.packageCheckFailed)
+          root.refreshFromPanel()
         } else if (text === "a" || text === "A") root.addProfile()
       }
 
@@ -664,7 +669,7 @@ Panel {
               foreground: root.foreground
               fontFamily: root.fontFamily
               bordered: true
-              onClicked: root.refresh(true, !root.packageCheckFailed)
+              onClicked: root.refreshFromPanel()
             }
           }
 

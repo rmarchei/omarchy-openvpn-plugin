@@ -120,7 +120,7 @@ class ConfigInfo:
     static_key: bool = False
     client: bool = False
     remote: bool = False
-    has_routes: bool = False
+    route_families: set[str] = field(default_factory=set)
     inline: bool = False
     missing_files: list[str] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
@@ -161,9 +161,13 @@ def run(command: list[str], *, input_text: str | None = None, check: bool = True
     except FileNotFoundError as error:
         raise WidgetError(tr("error.commandMissing", command[0])) from error
     if check and result.returncode != 0:
-        message = (result.stderr or result.stdout or tr("error.commandFailed", command[0])).strip()
-        raise WidgetError(" ".join(message.split()))
+        raise command_error(result)
     return result
+
+
+def command_error(result: subprocess.CompletedProcess[str]) -> WidgetError:
+    message = (result.stderr or result.stdout or tr("error.commandFailed", result.args[0])).strip()
+    return WidgetError(" ".join(message.split()))
 
 
 def emit(payload: dict[str, Any], exit_code: int = 0) -> None:
@@ -402,7 +406,7 @@ def inspect_config(path: Path) -> ConfigInfo:
         elif directive == "remote":
             info.remote = True
         elif directive in {"route", "route-ipv6"}:
-            info.has_routes = True
+            info.route_families.add("ipv4" if directive == "route" else "ipv6")
         elif directive == "auth-user-pass":
             info.user_pass = True
         elif directive in FILE_DIRECTIVES and len(tokens) > 1 and tokens[1] != "[inline]":
@@ -559,16 +563,16 @@ def source_hash(path: Path) -> str:
 
 
 @contextmanager
-def import_source(path: Path, info: ConfigInfo, *, replacing: bool = False) -> Iterator[Path]:
+def import_source(path: Path, info: ConfigInfo) -> Iterator[Path]:
     # NetworkManager writes inline blocks to <file basename>-<tag>.pem.
     # Keep relative paths valid, isolate profiles with the same basename and
     # never overwrite a working connection's keys while staging an update.
     if not info.inline:
         yield path
         return
-    alias = import_alias(path)
-    if replacing:
-        alias = alias.with_stem(f"{alias.stem}-{os.urandom(8).hex()}")
+    # A previous import may have crashed before removing its symlink.
+    prefix = import_alias(path).stem
+    alias = path.with_stem(f"{prefix}-{os.urandom(8).hex()}")
     try:
         alias.symlink_to(path.name)
     except OSError as error:
@@ -598,6 +602,34 @@ def import_profile(path: Path, info: ConfigInfo) -> tuple[str, list[str]]:
     return uuid, blobs
 
 
+def update_routes(imported: Any, updated: Any, info: ConfigInfo, existing: dict[str, Any]) -> None:
+    # 0.4.0 recorded a single flag for both families. Track them separately
+    # from now on so an IPv4-only profile leaves manual IPv6 routes alone.
+    previous = existing.get("sourceRoutes")
+    families = info.route_families.copy()
+    if previous is True:
+        families.update(("ipv4", "ipv6"))
+    elif isinstance(previous, list):
+        families.update(previous)
+    if not families:
+        return
+    for family, incoming, target in (
+        ("ipv4", imported.get_setting_ip4_config(), updated.get_setting_ip4_config()),
+        ("ipv6", imported.get_setting_ip6_config(), updated.get_setting_ip6_config()),
+    ):
+        if family not in families:
+            continue
+        if incoming and target:
+            target.props.routes = incoming.props.routes
+        elif incoming:
+            setting = incoming.duplicate()
+            if not setting.get_method():
+                setting.props.method = "auto"
+            updated.add_setting(setting)
+        elif target:
+            target.clear_routes()
+
+
 def reimport_profile(path: Path, info: ConfigInfo, existing: dict[str, Any], digest: str) -> list[str]:
     """Use NetworkManager's OpenVPN importer, then update the same UUID in one operation."""
     try:
@@ -608,18 +640,18 @@ def reimport_profile(path: Path, info: ConfigInfo, existing: dict[str, Any], dig
     except (ImportError, ValueError) as error:
         raise WidgetError(tr("error.importRequires")) from error
 
-    plugin = NM.VpnPluginInfo.list_find_by_service(NM.VpnPluginInfo.list_load(), OPENVPN_SERVICE)
-    if not plugin:
-        raise WidgetError(tr("error.importRequires"))
-    client = NM.Client.new(None)
-    remote = client.get_connection_by_uuid(existing["uuid"])
-    current = remote.get_setting_vpn() if remote else None
-    if not current or current.get_service_type() != OPENVPN_SERVICE:
-        raise WidgetError(tr("error.notImported"))
-
     blobs = []
     try:
-        with import_source(path, info, replacing=True) as source:
+        plugin = NM.VpnPluginInfo.list_find_by_service(NM.VpnPluginInfo.list_load(), OPENVPN_SERVICE)
+        if not plugin:
+            raise WidgetError(tr("error.importRequires"))
+        client = NM.Client.new(None)
+        remote = client.get_connection_by_uuid(existing["uuid"])
+        current = remote.get_setting_vpn() if remote else None
+        if not current or current.get_service_type() != OPENVPN_SERVICE:
+            raise WidgetError(tr("error.notImported"))
+
+        with import_source(path, info) as source:
             imported = plugin.load_editor_plugin().import_(str(source))
         vpn = imported.get_setting_vpn()
         if info.inline:
@@ -634,18 +666,7 @@ def reimport_profile(path: Path, info: ConfigInfo, existing: dict[str, Any], dig
         vpn.props.persistent = current.get_persistent()
         vpn.props.timeout = current.get_timeout()
         updated.add_setting(vpn.duplicate())
-        # Leave manually configured routes alone when the file has never
-        # supplied routes. Also handle removing the last route from the file.
-        if info.has_routes or existing.get("sourceRoutes"):
-            for incoming, target in (
-                (imported.get_setting_ip4_config(), updated.get_setting_ip4_config()),
-                (imported.get_setting_ip6_config(), updated.get_setting_ip6_config()),
-            ):
-                if incoming and target:
-                    target.props.routes = incoming.props.routes
-                elif incoming:
-                    updated.add_setting(incoming.duplicate())
-
+        update_routes(imported, updated, info, existing)
         commit_import(remote, updated)
     except Exception as error:
         remove_blobs({"blobs": blobs}, path)
@@ -694,8 +715,8 @@ def ensure_imported(path: Path, state: dict[str, dict[str, Any]], info: ConfigIn
         existing = {k: v for k, v in existing.items() if k != "splitTunnel"}
 
     state[key] = {**existing, "uuid": uuid, "blobs": blobs, "sourceHash": digest}
-    if info.has_routes:
-        state[key]["sourceRoutes"] = True
+    if info.route_families:
+        state[key]["sourceRoutes"] = sorted(info.route_families)
     else:
         state[key].pop("sourceRoutes", None)
     save_state(state)
@@ -891,7 +912,11 @@ def activate_cancellable(command: list[str], uuid: str) -> bool:
             while not activation.done() and not is_up(nm_connections().get(uuid)):
                 wait([activation], timeout=0.15)
             if not activation.done() or activation.exception() is None:
-                run(["nmcli", "connection", "down", "uuid", uuid])
+                # Activation can fail between the state check and the down
+                # request. Only report a failure if this VPN is still up.
+                result = run(["nmcli", "connection", "down", "uuid", uuid], check=False)
+                if result.returncode and is_up(nm_connections().get(uuid)):
+                    raise command_error(result)
             return False
         activation.result()  # Propagate ordinary activation failures.
         return True
@@ -903,8 +928,18 @@ def command_connect(args: argparse.Namespace) -> None:
     if info.problems:
         raise WidgetError(info.problems[0])
 
+    def check_cancelled() -> None:
+        if args.cancellable and cancel_requested():
+            name = display_name(path, load_state().get(str(path), {}), args.config_dir)
+            emit({"ok": True, "cancelled": True, "message": tr("result.cancelled", name)})
+
     required = info.required_secrets
-    secrets = {name: secret_lookup(path, name) for name in required}
+    secrets = {}
+    for field_name in required:
+        check_cancelled()
+        secrets[field_name] = secret_lookup(path, field_name)
+    # Unlocking the keyring can take long enough for the user to cancel.
+    check_cancelled()
     missing = [secret_label(name) for name in required if not secrets[name]]
     if missing:
         fields = missing[0]
@@ -948,8 +983,7 @@ def command_connect(args: argparse.Namespace) -> None:
         modify += ["ipv4.never-default", "no", "ipv6.never-default", "no"]
         split_changed = True
 
-    if args.cancellable and cancel_requested():
-        emit({"ok": True, "cancelled": True, "message": tr("result.cancelled", name)})
+    check_cancelled()
     stopped = disconnect_managed(state, keep=path) if args.exclusive else []
     if modify:
         # Keep session overrides in memory. The restore below commits the

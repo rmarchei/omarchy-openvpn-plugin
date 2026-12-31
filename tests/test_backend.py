@@ -11,7 +11,7 @@ import sys
 import tempfile
 from threading import Event
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 BACKEND = Path(__file__).parents[1] / "scripts" / "openvpn-plugin"
 loader = SourceFileLoader("openvpn_plugin", str(BACKEND))
@@ -421,6 +421,75 @@ class ImportTests(TempDirTestCase):
         self.assertTrue(settings["ipv4"]["never-default"])
         self.assertEqual(settings["ipv4"]["route-data"][0]["dest"], "10.1.0.0")
 
+    def test_removed_routes_are_cleared_even_if_the_importer_omits_a_family(self):
+        imported, updated = Mock(), Mock()
+        imported.get_setting_ip4_config.return_value = None
+        imported.get_setting_ip6_config.return_value = None
+        for previous in (True, ["ipv4", "ipv6"]):
+            with self.subTest(previous=previous):
+                updated.reset_mock()
+                module.update_routes(imported, updated, module.ConfigInfo(), {"sourceRoutes": previous})
+                updated.get_setting_ip4_config().clear_routes.assert_called_once_with()
+                updated.get_setting_ip6_config().clear_routes.assert_called_once_with()
+
+    def test_removing_ipv6_routes_preserves_the_new_ipv4_routes(self):
+        path = self.write("office.ovpn", CLIENT + "route 10.1.0.0 255.255.0.0\n")
+        imported, updated = Mock(), Mock()
+        imported.get_setting_ip4_config().props.routes = ["10.1.0.0/16"]
+        imported.get_setting_ip6_config.return_value = None
+        module.update_routes(imported, updated, module.inspect_config(path), {"sourceRoutes": ["ipv4", "ipv6"]})
+        self.assertEqual(updated.get_setting_ip4_config().props.routes, ["10.1.0.0/16"])
+        updated.get_setting_ip6_config().clear_routes.assert_called_once_with()
+        updated.reset_mock()
+        module.update_routes(imported, updated, module.inspect_config(path), {"sourceRoutes": ["ipv4"]})
+        updated.get_setting_ip6_config().clear_routes.assert_not_called()
+
+    def test_route_families_saved_and_removed_only_after_reimport(self):
+        path = self.write("office.ovpn", CLIENT + "--route-ipv6 fd00::/64\n")
+        state = {str(path): {"uuid": "u1"}}
+        with (
+            patch.object(module, "nm_connections", return_value=connection("u1", "Office")),
+            patch.object(module, "reimport_profile", return_value=[]) as update,
+            patch.object(module, "save_state"),
+        ):
+            module.ensure_imported(path, state, module.inspect_config(path), "office")
+            self.assertEqual(state[str(path)]["sourceRoutes"], ["ipv6"])
+            path.write_text(CLIENT)
+            module.ensure_imported(path, state, module.inspect_config(path), "office")
+            self.assertEqual(update.call_args.args[2]["sourceRoutes"], ["ipv6"])
+            self.assertNotIn("sourceRoutes", state[str(path)])
+
+    def test_new_ip_settings_always_have_a_method(self):
+        imported, updated = Mock(), Mock()
+        updated.get_setting_ip6_config.return_value = None
+        setting = imported.get_setting_ip6_config().duplicate()
+        setting.get_method.return_value = None
+        module.update_routes(imported, updated, module.ConfigInfo(route_families={"ipv6"}), {})
+        self.assertEqual(setting.props.method, "auto")
+        updated.add_setting.assert_called_once_with(setting)
+
+    @unittest.skipUnless(find_spec("gi"), "python-gobject not installed")
+    def test_reimport_reports_libnm_initialization_errors_with_the_filename(self):
+        import gi
+
+        try:
+            gi.require_version("NM", "1.0")
+            from gi.repository import NM, GLib
+        except (ImportError, ValueError):
+            self.skipTest("libnm not installed")
+        path = self.write("office.ovpn", CLIENT)
+        for failing in ("plugins", "client"):
+            with (
+                self.subTest(failing=failing),
+                patch.object(NM.VpnPluginInfo, "list_load") as plugins,
+                patch.object(NM.VpnPluginInfo, "list_find_by_service"),
+                patch.object(NM.Client, "new") as client,
+            ):
+                method = plugins if failing == "plugins" else client
+                method.side_effect = GLib.Error("offline")
+                with self.assertRaisesRegex(module.WidgetError, r"Could not update office\.ovpn\. offline"):
+                    module.reimport_profile(path, module.inspect_config(path), {"uuid": "u1"}, module.source_hash(path))
+
     def test_failed_update_keeps_old_files_and_retries_before_connecting(self):
         path = self.write("office.ovpn", CLIENT)
         prefix = module.import_alias(path).stem
@@ -464,14 +533,15 @@ class ImportTests(TempDirTestCase):
         path = self.write("office/client.ovpn", CLIENT + "<ca>\nexample\n</ca>\n")
         info = module.inspect_config(path)
         first = module.import_alias(path)
-        with self.assertRaisesRegex(module.WidgetError, "failed"), module.import_source(path, info, replacing=True) as staged:
+        with self.assertRaisesRegex(module.WidgetError, "failed"), module.import_source(path, info) as staged:
             self.assertNotEqual(staged, first)
             self.assertEqual(staged.resolve(), path)
             raise module.WidgetError("failed")
         self.assertFalse(staged.is_symlink())
         first.write_text("unrelated file")
-        with self.assertRaises(module.WidgetError), module.import_source(path, info):
-            self.fail("An unrelated file should block the link")
+        with module.import_source(path, info) as fresh:
+            self.assertNotEqual(fresh, staged)
+            self.assertEqual(fresh.resolve(), path)
         self.assertEqual(first.read_text(), "unrelated file")
 
     def test_import_keeps_name_and_options_assigned_before_first_connection(self):
@@ -499,8 +569,8 @@ class ImportTests(TempDirTestCase):
 
     def test_inline_profiles_import_through_a_unique_link(self):
         path = self.write("office/client.ovpn", CLIENT + "<key>\n" + PLAIN_PEM + "</key>\n")
-        alias = module.import_alias(path)
-        blob = f"/home/u/.local/share/networkmanagement/certificates/nm-openvpn/{alias.stem}-key.pem"
+        stale = module.import_alias(path)
+        stale.symlink_to(path.name)
         seen = {}
 
         def fake_run(command, **_kwargs):
@@ -508,20 +578,22 @@ class ImportTests(TempDirTestCase):
                 source = Path(command[-1])
                 seen["source"] = source
                 seen["target"] = source.resolve()
+                seen["blob"] = f"/home/u/.local/share/networkmanagement/certificates/nm-openvpn/{source.stem}-key.pem"
             return type("Result", (), {"stdout": "", "returncode": 0})()
 
         with (
             patch.object(module, "nm_connections", side_effect=[{}, connection("u1", "x")]),
-            patch.object(module, "nm_vpn_data", return_value={"key": blob, "ca": "/etc/ssl/shared-ca.pem"}),
+            patch.object(module, "nm_vpn_data", side_effect=lambda _: {"key": seen["blob"], "ca": "/etc/ssl/shared-ca.pem"}),
             patch.object(module, "run", side_effect=fake_run),
         ):
             uuid, blobs = module.import_profile(path, module.inspect_config(path))
 
         self.assertEqual(uuid, "u1")
-        self.assertEqual(seen["source"], alias)
+        self.assertNotEqual(seen["source"], stale)
+        self.assertEqual(stale.readlink(), Path(path.name))
         self.assertEqual(seen["target"], path)
-        self.assertEqual(blobs, [blob])
-        self.assertFalse(alias.exists() or alias.is_symlink())
+        self.assertEqual(blobs, [seen["blob"]])
+        self.assertFalse(seen["source"].is_symlink())
 
     def test_blob_cleanup_only_removes_files_written_for_this_profile(self):
         path = self.write("office/client.ovpn", CLIENT)
@@ -643,10 +715,55 @@ class ConnectTests(TempDirTestCase):
     def test_early_cancel_does_not_disconnect_other_profiles(self):
         path = self.write("c.ovpn", CLIENT)
         state = {str(path): self.imported(path), "other": {"uuid": "u2"}}
-        with patch.object(module, "cancel_requested", return_value=True):
+        with patch.object(module, "cancel_requested", return_value=True), patch.object(module, "ensure_imported") as ensure:
             run, _, result = self.connect(path, state, {}, "--cancellable", "--exclusive")
         self.assertTrue(result["cancelled"])
+        ensure.assert_not_called()
         run.assert_not_called()
+
+    def test_cancel_during_keyring_unlock_stops_before_import_or_more_prompts(self):
+        path = self.write("office.ovpn", CLIENT + "auth-user-pass\n")
+        args = module.parser().parse_args(["connect", "--config", str(path), "--cancellable"])
+        with (
+            patch.object(module, "secret_lookup", return_value="") as lookup,
+            patch.object(module, "cancel_requested", side_effect=lambda: lookup.called),
+            patch.object(module, "load_state", return_value={str(path): {"name": "Office"}}),
+            patch.object(module, "ensure_imported") as ensure,
+            patch("sys.stdout", io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            module.command_connect(args)
+        lookup.assert_called_once_with(path, "username")
+        ensure.assert_not_called()
+        self.assertTrue(json.loads(output.getvalue())["cancelled"])
+
+    def test_cancel_only_reports_a_failed_down_if_the_profile_is_still_up(self):
+        def fake_run(command, *, check=True):
+            if "up" in command:
+                started.set()
+                if not stopping.wait(3):
+                    raise AssertionError("Cancellation was never sent")
+                raise module.WidgetError("Activation timed out")
+            self.assertEqual(command, ["nmcli", "connection", "down", "uuid", "u1"])
+            stopping.set()
+            self.assertFalse(check)
+            return CompletedProcess(command, 1, stderr="Cannot disconnect")
+
+        for still_up in (False, True):
+            started, stopping = Event(), Event()
+            active = connection("u1", "Office", "activating")
+            with (
+                self.subTest(still_up=still_up),
+                patch.object(module, "run", side_effect=fake_run),
+                patch.object(module, "cancel_requested", side_effect=started.is_set),
+                patch.object(module, "nm_connections", side_effect=[active, active if still_up else {}]),
+            ):
+                if still_up:
+                    with self.assertRaisesRegex(module.WidgetError, "Cannot disconnect"):
+                        module.activate_cancellable(["up"], "u1")
+                else:
+                    self.assertFalse(module.activate_cancellable(["up"], "u1"))
+                self.assertTrue(stopping.is_set())
 
     def test_cancel_during_activation_uses_same_uuid_and_cleans_up(self):
         path = self.write("c.ovpn", CLIENT + "auth-user-pass\n")
@@ -760,7 +877,7 @@ class ConnectTests(TempDirTestCase):
             (missing_file, "Missing pkcs12 file: missing.p12"),
             (no_passphrase, "Save the private key passphrase before connecting"),
         ):
-            args = type("Args", (), {"config": str(path), "config_dir": None, "exclusive": False})()
+            args = module.parser().parse_args(["connect", "--config", str(path)])
             with (
                 patch.object(module, "secret_lookup", return_value=""),
                 patch.object(module, "run") as run,

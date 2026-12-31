@@ -229,6 +229,11 @@ Panel {
     if (opened && editPath === "") Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
+  function closeEditors() {
+    if (editPath !== "") closeCredentials()
+    if (renamePath !== "") closeRename()
+  }
+
   function saveRename() {
     var name = renameText.trim()
     if (name === "") {
@@ -239,8 +244,7 @@ Panel {
   }
 
   function toggleOptions(profile) {
-    closeCredentials()
-    closeRename()
+    closeEditors()
     deletePath = ""
     optionsPath = optionsPath === profile.path ? "" : profile.path
   }
@@ -266,6 +270,7 @@ Panel {
 
   function runAction(kind, path, input) {
     if (actionProcess.running) return
+    if (kind === "connect" || kind === "disconnect" || kind === "disconnect-all") closeEditors()
     actionKind = kind
     actionPath = path || ""
     actionInput = input || ""
@@ -280,8 +285,7 @@ Panel {
   // steps aside while the dialog is up and comes back with the result.
   function addProfile() {
     if (pickProcess.running || actionProcess.running) return
-    closeCredentials()
-    closeRename()
+    closeEditors()
     pickProcess.running = true
     close()
   }
@@ -304,6 +308,7 @@ Panel {
 
   // Two clicks: the first arms the button, the second deletes.
   function deleteProfile(profile) {
+    closeEditors()
     optionsPath = ""
     if (deletePath !== profile.path) {
       deletePath = profile.path
@@ -558,7 +563,7 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
         if (text === "r" || text === "R") {
-          root.offerSetup = root.missingPackages !== ""
+          root.offerSetup = root.missingPackages !== "" || root.packageCheckFailed
           root.refresh(true)
         } else if (text === "a" || text === "A") root.addProfile()
       }
@@ -791,6 +796,7 @@ Panel {
 
                     PanelActionButton {
                       visible: !profileItem.live
+                      enabled: !actionProcess.running
                       iconText: "󰏫"
                       tooltipText: strings.t("action.rename")
                       foreground: root.foreground
@@ -801,6 +807,7 @@ Panel {
 
                     PanelActionButton {
                       visible: !profileItem.live && profileItem.modelData.requiredSecrets.length > 0
+                      enabled: !actionProcess.running
                       iconText: "󰌆"
                       tooltipText: profileItem.modelData.auth === "certificate" ? strings.t("action.editPassphrase") : strings.t("action.editCredentials")
                       foreground: root.foreground

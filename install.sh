@@ -27,14 +27,15 @@ for argument in "$@"; do
 done
 
 PLUGIN_ID="rmarchei.openvpn"
-PLUGIN_FILES=(manifest.json Panel.qml LICENSE scripts/openvpn-plugin scripts/openvpn-dependencies)
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 DESTINATION="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
 
 copy_plugin_files() {
   local file
-  mkdir -p -- "$DESTINATION/scripts"
-  for file in "${PLUGIN_FILES[@]}"; do
+  mkdir -p -- "$DESTINATION/scripts" "$DESTINATION/i18n"
+  # Install each catalog before the QML that reads it.
+  for file in "$SOURCE_DIR"/i18n/*.json manifest.json LICENSE scripts/openvpn-plugin scripts/openvpn-dependencies Panel.qml; do
+    file=${file#"$SOURCE_DIR"/}
     # Replace each file with a rename so the shell's hot reload never sees a partial write.
     cp -- "$SOURCE_DIR/$file" "$DESTINATION/$file.new"
     mv -f -- "$DESTINATION/$file.new" "$DESTINATION/$file"

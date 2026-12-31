@@ -77,6 +77,22 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("confirm --default=false", self.log.read_text())
         self.assertNotIn("pkg add", self.log.read_text())
 
+    def test_setup_prompt_uses_language_and_english_fallback(self):
+        self.missing("openvpn")
+        installed = self.home / "scripts/openvpn-dependencies"
+        installed.parent.mkdir()
+        installed.write_bytes(HELPER.read_bytes())
+        installed.chmod(0o755)
+        catalogs = self.home / "i18n"
+        catalogs.mkdir()
+        (catalogs / "en.json").write_bytes((ROOT / "i18n/en.json").read_bytes())
+        (catalogs / "pt.json").write_text('{"setup.install":"Instalar"}')
+        (catalogs / "pt-BR.json").write_text('{"setup.prompt":"Instalar com o Omarchy?"}')
+        self.env["OMARCHY_LANGUAGE_FILE"] = str(self.home / "language")
+        (self.home / "language").write_text("pt-BR\n")
+        self.assertEqual(self.run_script(installed, "setup").returncode, 130)
+        self.assertIn("--affirmative Instalar --negative Cancel Instalar com o Omarchy?", self.log.read_text())
+
     def test_setup_installs_only_missing_packages_and_refreshes(self):
         self.missing("openvpn")
         self.stub("gum", "exit 0")
@@ -102,9 +118,13 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("pkg add openvpn", self.log.read_text())
         installed = self.home / ".config/omarchy/plugins/rmarchei.openvpn/scripts/openvpn-dependencies"
         self.assertTrue(os.access(installed, os.X_OK))
+        english = installed.parents[1] / "i18n/en.json"
+        self.assertEqual(english.read_bytes(), (ROOT / "i18n/en.json").read_bytes())
+        english.write_text("{}")
         self.missing("openvpn")
         self.log.write_text("")
         result = self.run_script(ROOT / "install.sh", "--update")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("openvpn", result.stdout)
         self.assertNotIn("pkg add", self.log.read_text())
+        self.assertEqual(english.read_bytes(), (ROOT / "i18n/en.json").read_bytes())

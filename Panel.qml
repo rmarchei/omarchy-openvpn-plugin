@@ -14,6 +14,13 @@ Panel {
   ipcTarget: "rmarchei.openvpn"
   manageIpc: false
 
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+    // Refresh problems reported by the backend in the newly selected language.
+    onLanguageChanged: Qt.callLater(root.refresh)
+  }
+
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
@@ -75,7 +82,7 @@ Panel {
     try {
       return JSON.parse(String(raw || "{}"))
     } catch (error) {
-      return { ok: false, error: "The OpenVPN backend returned invalid data" }
+      return { ok: false, error: strings.t("error.invalidData") }
     }
   }
 
@@ -102,19 +109,20 @@ Panel {
   }
 
   function heroMeta() {
-    if (cancelling) return "Cancelling"
-    if (connecting) return "Connecting"
-    if (activeProfiles.length > 1) return activeProfiles.length + " connected"
-    return anyActive ? "Connected" : "Disconnected"
+    if (cancelling) return strings.t("status.cancelling")
+    if (connecting) return strings.t("status.connecting")
+    if (activeProfiles.length > 1)
+      return strings.tn("status.connections", activeProfiles.length).arg(Commons.I18n.formatNumber(activeProfiles.length))
+    return anyActive ? strings.t("status.connected") : strings.t("status.disconnected")
   }
 
   function formatBytes(bytes) {
     var n = Number(bytes)
     if (!isFinite(n) || n < 0) n = 0
-    if (n < 1024) return Math.round(n) + " B"
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB"
-    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB"
-    return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB"
+    if (n < 1024) return Commons.I18n.formatNumber(Math.round(n)) + " B"
+    if (n < 1024 * 1024) return Commons.I18n.formatNumber(n / 1024, 1) + " KB"
+    if (n < 1024 * 1024 * 1024) return Commons.I18n.formatNumber(n / (1024 * 1024), 1) + " MB"
+    return Commons.I18n.formatNumber(n / (1024 * 1024 * 1024), 2) + " GB"
   }
 
   function formatDuration(seconds) {
@@ -122,10 +130,10 @@ Panel {
     var days = Math.floor(total / 86400)
     var hours = Math.floor(total % 86400 / 3600)
     var minutes = Math.floor(total % 3600 / 60)
-    if (days > 0) return days + "d " + hours + "h"
-    if (hours > 0) return hours + "h " + minutes + "m"
-    if (minutes > 0) return minutes + "m " + (total % 60) + "s"
-    return (total % 60) + "s"
+    if (days > 0) return strings.t("duration.daysHours").arg(Commons.I18n.formatNumber(days)).arg(Commons.I18n.formatNumber(hours))
+    if (hours > 0) return strings.t("duration.hoursMinutes").arg(Commons.I18n.formatNumber(hours)).arg(Commons.I18n.formatNumber(minutes))
+    if (minutes > 0) return strings.t("duration.minutesSeconds").arg(Commons.I18n.formatNumber(minutes)).arg(Commons.I18n.formatNumber(total % 60))
+    return strings.t("duration.seconds").arg(Commons.I18n.formatNumber(total % 60))
   }
 
   function rateText(device, key) {
@@ -140,11 +148,11 @@ Panel {
 
   function authLabel(profile) {
     switch (profile.auth) {
-    case "certificate": return profile.pkcs12 ? "PKCS#12 certificate" : "Certificate"
-    case "password-certificate": return "Certificate + password"
-    case "password": return "Password"
-    case "static-key": return "Static key"
-    default: return "No authentication"
+    case "certificate": return profile.pkcs12 ? strings.t("auth.pkcs12") : strings.t("auth.certificate")
+    case "password-certificate": return strings.t("auth.combined")
+    case "password": return strings.t("auth.password")
+    case "static-key": return strings.t("auth.staticKey")
+    default: return strings.t("auth.none")
     }
   }
 
@@ -153,16 +161,17 @@ Panel {
   }
 
   function statusLabel(profile) {
-    if (actionPath === profile.path && actionKind === "connect") return cancelling ? "Cancelling…" : "Connecting…"
-    if (actionPath === profile.path && actionKind === "disconnect") return "Disconnecting…"
-    if (profile.state === "activating") return "Connecting…"
-    if (profile.active) return "Connected"
+    if (actionPath === profile.path && actionKind === "connect")
+      return cancelling ? strings.t("status.cancellingProgress") : strings.t("status.connectingProgress")
+    if (actionPath === profile.path && actionKind === "disconnect") return strings.t("status.disconnectingProgress")
+    if (profile.state === "activating") return strings.t("status.connectingProgress")
+    if (profile.active) return strings.t("status.connected")
     if (profile.problems.length > 0) return profile.problems[0]
-    if (profile.requiredSecrets.length === 0) return "Ready"
-    if (profile.hasSecrets) return "Credentials saved"
+    if (profile.requiredSecrets.length === 0) return strings.t("status.ready")
+    if (profile.hasSecrets) return strings.t("status.saved")
     var missing = missingSecrets(profile)
-    if (missing.length === 1 && missing[0] === "cert-pass") return "Key passphrase required"
-    return "Credentials required"
+    if (missing.length === 1 && missing[0] === "cert-pass") return strings.t("status.passphraseRequired")
+    return strings.t("status.credentialsRequired")
   }
 
   function needs(field) {
@@ -219,7 +228,7 @@ Panel {
   function saveRename() {
     var name = renameText.trim()
     if (name === "") {
-      errorMessage = "Profile name is required"
+      errorMessage = strings.t("error.nameRequired")
       return
     }
     runAction("rename", renamePath, JSON.stringify({ name: name }) + "\n")
@@ -287,11 +296,15 @@ Panel {
   }
 
   function saveCredentials() {
-    var labels = { username: "Username", password: "Password", "cert-pass": "Key passphrase" }
+    const required = {
+      username: strings.t("error.usernameRequired"),
+      password: strings.t("error.passwordRequired"),
+      "cert-pass": strings.t("error.passphraseRequired")
+    }
     var values = { username: usernameText.trim(), password: passwordText, "cert-pass": passphraseText }
     for (let index = 0; index < editFields.length; index++) {
       if (values[editFields[index]] === "") {
-        errorMessage = labels[editFields[index]] + " is required"
+        errorMessage = required[editFields[index]]
         return
       }
     }
@@ -364,7 +377,7 @@ Panel {
         root.profiles = result.profiles || []
         root.listErrorMessage = ""
       } else {
-        root.listErrorMessage = result.error || String(listError.text || "Could not load OpenVPN profiles").trim()
+        root.listErrorMessage = result.error || String(listError.text || strings.t("error.loadProfiles")).trim()
       }
     }
   }
@@ -381,7 +394,7 @@ Panel {
       if (exitCode === 0 && result.ok) {
         if (result.path) root.runAction("add-profile", result.path)
       } else {
-        root.errorMessage = result.error || String(pickError.text || "Could not open the file chooser").trim()
+        root.errorMessage = result.error || String(pickError.text || strings.t("error.openChooser")).trim()
       }
     }
   }
@@ -410,7 +423,12 @@ Panel {
       root.actionPath = ""
       root.cancelling = false
       if (exitCode === 0 && result.ok) {
-        root.message = result.message || "Done"
+        if (completedKind === "add-profile" && result.added && result.added.length > 1) {
+          root.message = strings.tn("result.addedCount", result.added.length)
+            .arg(Commons.I18n.formatNumber(result.added.length)).arg(completedPath.split("/").pop())
+        } else {
+          root.message = result.message || strings.t("result.done")
+        }
         root.errorMessage = ""
         if (completedKind === "save-credentials") root.closeCredentials()
         if (completedKind === "rename") root.closeRename()
@@ -420,7 +438,7 @@ Panel {
         else if (shouldConnect) Qt.callLater(function() { root.runAction("connect", completedPath) })
         else root.refresh()
       } else {
-        root.errorMessage = result.error || String(actionError.text || "OpenVPN action failed").trim()
+        root.errorMessage = result.error || String(actionError.text || strings.t("error.action")).trim()
         root.connectAfterSave = false
         root.refresh()
       }
@@ -558,7 +576,7 @@ Panel {
                 PanelActionButton {
                   visible: header.canDisconnectAll
                   iconText: "󰍃"
-                  tooltipText: "Disconnect all"
+                  tooltipText: strings.t("action.disconnectAll")
                   foreground: hero.foreground
                   fontFamily: hero.fontFamily
                   onClicked: header.disconnectAll()
@@ -570,8 +588,8 @@ Panel {
           InfoLabel {
             visible: root.missingPackages !== "" || root.packageCheckFailed
             width: parent.width
-            text: root.packageCheckFailed ? "Could not check installed packages. Press R to retry."
-              : "Press R to install the missing packages (" + root.missingPackages.split(" ").join(", ") + ")."
+            text: root.packageCheckFailed ? strings.t("setup.checkFailed")
+              : strings.t("setup.retry").arg(root.missingPackages.split(" ").join(", "))
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
           }
@@ -596,7 +614,7 @@ Panel {
             PanelSectionHeader {
               Layout.fillWidth: true
               Layout.alignment: Qt.AlignVCenter
-              text: "PROFILES"
+              text: strings.t("section.profiles")
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -605,7 +623,7 @@ Panel {
               visible: root.profiles.length > 0
               enabled: !pickProcess.running && !actionProcess.running
               iconText: "󰐕"
-              tooltipText: "Add profile (.ovpn, .conf or .zip)"
+              tooltipText: strings.t("action.addFiles")
               foreground: root.foreground
               fontFamily: root.fontFamily
               Layout.alignment: Qt.AlignVCenter
@@ -617,7 +635,7 @@ Panel {
             visible: root.profiles.length === 0 && root.shownError === ""
             textFormat: Text.PlainText
             width: parent.width
-            text: "No profiles in " + root.configDirectory + " yet. Add an .ovpn, .conf or .zip bundle, or copy files there."
+            text: strings.t("profiles.empty").arg(root.configDirectory)
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
@@ -628,7 +646,7 @@ Panel {
           Button {
             visible: root.profiles.length === 0 && root.shownError === ""
             anchors.horizontalCenter: parent.horizontalCenter
-            text: pickProcess.running ? "Choosing…" : "Add profile…"
+            text: pickProcess.running ? strings.t("action.choosing") : strings.t("action.add")
             foreground: root.foreground
             fontFamily: root.fontFamily
             bordered: true
@@ -708,7 +726,7 @@ Panel {
                       Text {
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
-                        text: root.authLabel(profileItem.modelData) + " · " + root.statusLabel(profileItem.modelData)
+                        text: strings.t("profiles.summary").arg(root.authLabel(profileItem.modelData)).arg(root.statusLabel(profileItem.modelData))
                         color: profileItem.modelData.problems.length > 0 && !profileItem.live ? root.urgent : root.dim
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
@@ -720,7 +738,7 @@ Panel {
                       visible: !profileItem.live
                       enabled: !actionProcess.running && profileItem.modelData.problems.length === 0
                       iconText: "󰍂"
-                      tooltipText: "Connect"
+                      tooltipText: strings.t("action.connect")
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -730,7 +748,7 @@ Panel {
                     PanelActionButton {
                       visible: !profileItem.live
                       iconText: "󰏫"
-                      tooltipText: "Rename profile"
+                      tooltipText: strings.t("action.rename")
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -740,7 +758,7 @@ Panel {
                     PanelActionButton {
                       visible: !profileItem.live && profileItem.modelData.requiredSecrets.length > 0
                       iconText: "󰌆"
-                      tooltipText: profileItem.modelData.auth === "certificate" ? "Edit key passphrase" : "Edit keyring credentials"
+                      tooltipText: profileItem.modelData.auth === "certificate" ? strings.t("action.editPassphrase") : strings.t("action.editCredentials")
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -752,8 +770,8 @@ Panel {
                       enabled: !actionProcess.running
                       iconText: "󰆴"
                       tooltipText: profileItem.confirmingDelete
-                        ? "Click again to delete " + root.sharedLabel(profileItem.modelData.relativePath)
-                        : "Delete profile"
+                        ? strings.t("action.confirmDelete").arg(root.sharedLabel(profileItem.modelData.relativePath))
+                        : strings.t("action.delete")
                       foreground: profileItem.confirmingDelete ? root.urgent : root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -764,7 +782,7 @@ Panel {
                       visible: profileItem.live
                       enabled: profileItem.pending ? !root.cancelling : !actionProcess.running
                       iconText: profileItem.pending ? "󰅖" : "󰍃"
-                      tooltipText: profileItem.pending ? "Cancel connection" : "Disconnect"
+                      tooltipText: profileItem.pending ? strings.t("action.cancelConnection") : strings.t("action.disconnect")
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -785,18 +803,18 @@ Panel {
                     columnSpacing: Style.space(20)
                     rowSpacing: Style.spacing.labelGap
 
-                    DetailPair { label: "Receiving"; value: root.rateText(profileItem.details.device, "rxRate") }
-                    DetailPair { label: "Sending"; value: root.rateText(profileItem.details.device, "txRate") }
-                    DetailPair { label: "Downloaded"; value: root.totalText(profileItem.details.device, "rx") }
-                    DetailPair { label: "Uploaded"; value: root.totalText(profileItem.details.device, "tx") }
-                    DetailPair { label: "Tunnel IP"; value: profileItem.details.address || "--" }
+                    DetailPair { label: strings.t("details.receiving"); value: root.rateText(profileItem.details.device, "rxRate") }
+                    DetailPair { label: strings.t("details.sending"); value: root.rateText(profileItem.details.device, "txRate") }
+                    DetailPair { label: strings.t("details.downloaded"); value: root.totalText(profileItem.details.device, "rx") }
+                    DetailPair { label: strings.t("details.uploaded"); value: root.totalText(profileItem.details.device, "tx") }
+                    DetailPair { label: strings.t("details.tunnelIp"); value: profileItem.details.address || "--" }
                     DetailPair {
-                      label: "Connected"
+                      label: strings.t("details.connected")
                       value: profileItem.details.since ? root.formatDuration(root.now - profileItem.details.since) : "--"
                     }
                     DetailPair {
                       Layout.columnSpan: 2
-                      label: "Server"
+                      label: strings.t("details.server")
                       value: profileItem.details.server || "--"
                     }
                   }
@@ -812,7 +830,7 @@ Panel {
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
             PanelSectionHeader {
-              text: "PROFILE NAME"
+              text: strings.t("section.profileName")
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -821,7 +839,7 @@ Panel {
               id: profileNameField
               width: parent.width
               foreground: root.foreground
-              placeholderText: "Profile name"
+              placeholderText: strings.t("field.profileName")
               text: root.renameText
               onTextChanged: root.renameText = text
               onAccepted: root.saveRename()
@@ -833,7 +851,7 @@ Panel {
               spacing: Style.space(8)
 
               Button {
-                text: "Save name"
+                text: strings.t("action.saveName")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 bordered: true
@@ -841,7 +859,7 @@ Panel {
                 onClicked: root.saveRename()
               }
               Button {
-                text: "Cancel"
+                text: strings.t("action.cancel")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: root.closeRename()
@@ -856,7 +874,8 @@ Panel {
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
             PanelSectionHeader {
-              text: (root.editFields.length === 1 && root.needs("cert-pass") ? "KEY PASSPHRASE · " : "CREDENTIALS · ") + root.sharedLabel(root.editName.toUpperCase())
+              text: (root.editFields.length === 1 && root.needs("cert-pass")
+                ? strings.t("section.passphrase") : strings.t("section.credentials")).arg(root.sharedLabel(root.editName.toUpperCase()))
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -866,7 +885,7 @@ Panel {
               visible: root.needs("username")
               width: parent.width
               foreground: root.foreground
-              placeholderText: "Username"
+              placeholderText: strings.t("field.username")
               text: root.usernameText
               onTextChanged: root.usernameText = text
               onAccepted: passwordField.forceActiveFocus()
@@ -878,7 +897,7 @@ Panel {
               visible: root.needs("password")
               width: parent.width
               foreground: root.foreground
-              placeholderText: "Password"
+              placeholderText: strings.t("field.password")
               password: true
               text: root.passwordText
               onTextChanged: root.passwordText = text
@@ -891,7 +910,7 @@ Panel {
               visible: root.needs("cert-pass")
               width: parent.width
               foreground: root.foreground
-              placeholderText: "Private key passphrase"
+              placeholderText: strings.t("field.passphrase")
               password: true
               text: root.passphraseText
               onTextChanged: root.passphraseText = text
@@ -904,7 +923,7 @@ Panel {
               spacing: Style.space(8)
 
               Button {
-                text: root.connectAfterSave ? "Save and connect" : "Save to keyring"
+                text: root.connectAfterSave ? strings.t("action.saveConnect") : strings.t("action.saveKeyring")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 bordered: true
@@ -912,7 +931,7 @@ Panel {
                 onClicked: root.saveCredentials()
               }
               Button {
-                text: "Cancel"
+                text: strings.t("action.cancel")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: root.closeCredentials()

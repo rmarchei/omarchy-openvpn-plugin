@@ -181,6 +181,14 @@ CI runs the backend tests on Python 3.14 and 3.15 and checks linting and formatt
 
 Locally, `scripts/lint-qml` uses the Omarchy modules in `/usr/share/omarchy` by default. Set `OMARCHY_PATH` to the root of an Omarchy checkout to use that version.
 
+### Translations
+
+The widget follows **Setup → Region → Language**. English is included. To add a language, create `i18n/<code>.json` using the keys in [i18n/en.json](i18n/en.json). Partial translations work. For example, `pt-BR` falls back to `pt`, then to English for each missing message.
+
+Keep placeholders such as `%1` and `%2` in the translated text. You can reorder them. For plural entries, include `other` and the forms your language uses. The panel updates when you change the language. The backend and setup prompt read the selected language each time they run.
+
+### Local development
+
 The backend can be run on its own:
 
 ```bash

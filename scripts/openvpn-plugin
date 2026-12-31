@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import cache
 import hashlib
 import json
 import os
@@ -34,7 +35,6 @@ SUPPORTED_SUFFIXES = {".ovpn", ".conf"}
 # which is how most providers ship certificate bundles.
 SCAN_DEPTH = 1
 SECRET_FIELDS = ("username", "password", "cert-pass")
-SECRET_LABELS = {"username": "username", "password": "password", "cert-pass": "private key passphrase"}
 # NM_SETTING_SECRET_FLAG_NOT_SAVED: NetworkManager never persists the secret and
 # asks a secret agent (here, nmcli's passwd-file) on every activation.
 SECRET_FLAG_NOT_SAVED = "2"
@@ -55,6 +55,50 @@ ENCRYPTED_KEY_MARKERS = ("Proc-Type: 4,ENCRYPTED", "-----BEGIN ENCRYPTED PRIVATE
 MAX_PROFILE_BYTES = 1024 * 1024
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 MAX_ARCHIVE_FILES = 200
+CATALOG_DIR = Path(__file__).resolve().parents[1] / "i18n"
+
+
+@cache
+def translations() -> dict[str, str]:
+    """Match Commons.Translations for each short-lived backend invocation."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    language_file = Path(os.environ.get("OMARCHY_LANGUAGE_FILE") or config / "omarchy/language")
+    try:
+        language = language_file.read_text().strip()
+    except (OSError, UnicodeError):
+        language = "en"
+    if not re.fullmatch(r"[a-z]{2,3}(-[A-Za-z]{2})?", language):
+        language = "en"
+
+    strings = {}
+    for code in dict.fromkeys(("en", language.split("-")[0], language)):
+        try:
+            catalog = json.loads((CATALOG_DIR / f"{code}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(catalog, dict):
+            continue
+        for key, value in catalog.items():
+            # As with Translations.t(), use the generic form for CLI output.
+            # The panel selects the locale's plural form with tn().
+            if isinstance(value, dict):
+                value = value.get("other")
+            if isinstance(value, str) and value:
+                strings[key] = value
+    return strings
+
+
+def tr(key: str, *args: object) -> str:
+    # Substitute once so a %2 in a filename stays literal.
+    def substitute(match: re.Match[str]) -> str:
+        index = int(match[1]) - 1
+        return str(args[index]) if index < len(args) else match[0]
+
+    return re.sub(r"%([1-9][0-9]?)", substitute, translations().get(key, key))
+
+
+def secret_label(field_name: str) -> str:
+    return {"username": tr("secret.username"), "password": tr("secret.password"), "cert-pass": tr("secret.passphrase")}[field_name]
 
 
 class WidgetError(RuntimeError):
@@ -73,7 +117,12 @@ class ConfigInfo:
     client: bool = False
     remote: bool = False
     inline: bool = False
-    problems: list[str] = field(default_factory=list)
+    missing_files: list[str] = field(default_factory=list)
+    config_errors: list[str] = field(default_factory=list)
+
+    @property
+    def problems(self) -> list[str]:
+        return self.missing_files + self.config_errors
 
     @property
     def auth(self) -> str:
@@ -105,9 +154,9 @@ def run(command: list[str], *, input_text: str | None = None, check: bool = True
             command, input=input_text, stdin=subprocess.DEVNULL if input_text is None else None, text=True, capture_output=True, check=False
         )
     except FileNotFoundError as error:
-        raise WidgetError(f"Required command not found: {command[0]}") from error
+        raise WidgetError(tr("error.commandMissing", command[0])) from error
     if check and result.returncode != 0:
-        message = (result.stderr or result.stdout or f"{command[0]} failed").strip()
+        message = (result.stderr or result.stdout or tr("error.commandFailed", command[0])).strip()
         raise WidgetError(" ".join(message.split()))
     return result
 
@@ -303,7 +352,7 @@ def inspect_config(path: Path) -> ConfigInfo:
     info = ConfigInfo()
     text = read_text(path)
     if text is None:
-        info.problems.append("Cannot read the configuration file")
+        info.config_errors.append(tr("error.readConfig"))
         return info
 
     # Each file directive maps to ("file", path) or ("inline", contents); like
@@ -350,7 +399,7 @@ def inspect_config(path: Path) -> ConfigInfo:
 
     for directive, (kind, value) in sources.items():
         if kind == "file" and not resolve_reference(path.parent, value).exists():
-            info.problems.append(f"Missing {directive} file: {value}")
+            info.missing_files.append(tr("error.missingFile", directive, value))
 
     if info.pkcs12:
         # NetworkManager always asks for a passphrase to open a PKCS#12 bundle.
@@ -361,9 +410,9 @@ def inspect_config(path: Path) -> ConfigInfo:
         info.key_encrypted = pem_is_encrypted(key_text or "")
 
     if not info.client and not info.static_key:
-        info.problems.append("Not an OpenVPN client configuration")
+        info.config_errors.append(tr("error.invalidClient"))
     if not info.remote:
-        info.problems.append("No remote server defined")
+        info.config_errors.append(tr("error.noRemote"))
     return info
 
 
@@ -384,7 +433,7 @@ def secret_lookup(path: Path, field_name: str) -> str:
 
 
 def secret_store(path: Path, field_name: str, value: str) -> None:
-    label = f"OpenVPN {SECRET_LABELS[field_name]} for {path.stem}"
+    label = tr("secret.label", secret_label(field_name), path.stem)
     run(["secret-tool", "store", "--label", label, *secret_attributes(path, field_name)], input_text=value)
 
 
@@ -446,7 +495,7 @@ def discover(directory: Path, depth: int = SCAN_DEPTH) -> list[Path]:
 def require_config(raw: str) -> Path:
     path = expand_path(raw).resolve()
     if not path.is_file() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
-        raise WidgetError("The selected OpenVPN configuration does not exist")
+        raise WidgetError(tr("error.configMissing"))
     return path
 
 
@@ -505,7 +554,7 @@ def import_profile(path: Path, info: ConfigInfo) -> tuple[str, list[str]]:
     after = nm_connections()
     imported = [uuid for uuid in after if uuid not in before and after[uuid]["type"] == "vpn"]
     if len(imported) != 1:
-        raise WidgetError("NetworkManager imported the profile but its UUID could not be identified")
+        raise WidgetError(tr("error.unknownUuid"))
     uuid = imported[0]
 
     blobs: list[str] = []
@@ -610,9 +659,9 @@ def read_payload() -> dict[str, Any]:
     try:
         payload = json.loads(sys.stdin.readline() or "{}")
     except json.JSONDecodeError as error:
-        raise WidgetError("Invalid payload") from error
+        raise WidgetError(tr("error.invalidPayload")) from error
     if not isinstance(payload, dict):
-        raise WidgetError("Invalid payload")
+        raise WidgetError(tr("error.invalidPayload"))
     return payload
 
 
@@ -621,7 +670,7 @@ def command_save_credentials(args: argparse.Namespace) -> None:
     info = inspect_config(path)
     required = info.required_secrets
     if not required:
-        raise WidgetError("This profile does not need any credentials")
+        raise WidgetError(tr("error.noCredentials"))
 
     payload = read_payload()
     values = {
@@ -631,19 +680,19 @@ def command_save_credentials(args: argparse.Namespace) -> None:
     }
     for name in required:
         if not values[name]:
-            raise WidgetError(f"The {SECRET_LABELS[name]} is required")
+            raise WidgetError(tr("error.secretRequired", secret_label(name)))
         if any(character in values[name] for character in "\0\r\n"):
-            raise WidgetError(f"The {SECRET_LABELS[name]} cannot contain line breaks")
+            raise WidgetError(tr("error.lineBreak", secret_label(name)))
     for name in required:
         secret_store(path, name, values[name])
-    emit({"ok": True, "message": f"Credentials saved for {path.stem}"})
+    emit({"ok": True, "message": tr("result.saved", path.stem)})
 
 
 def command_rename(args: argparse.Namespace) -> None:
     path = require_config(args.config)
     name = str(read_payload().get("name", "")).strip()
     if not name:
-        raise WidgetError("Profile name is required")
+        raise WidgetError(tr("error.nameRequired"))
 
     state = load_state()
     record = state.setdefault(str(path), {})
@@ -655,7 +704,7 @@ def command_rename(args: argparse.Namespace) -> None:
             record.pop("uuid", None)
     record["name"] = name
     save_state(state)
-    emit({"ok": True, "message": f"Profile renamed to {name}"})
+    emit({"ok": True, "message": tr("result.renamed", name)})
 
 
 def disconnect_managed(state: dict[str, dict[str, Any]], *, keep: Path | None = None) -> list[str]:
@@ -702,9 +751,12 @@ def command_connect(args: argparse.Namespace) -> None:
 
     required = info.required_secrets
     secrets = {name: secret_lookup(path, name) for name in required}
-    missing = [SECRET_LABELS[name] for name in required if not secrets[name]]
+    missing = [secret_label(name) for name in required if not secrets[name]]
     if missing:
-        raise WidgetError(f"Save the {' and '.join(missing)} before connecting")
+        fields = missing[0]
+        for label in missing[1:]:
+            fields = tr("secret.pair", fields, label)
+        raise WidgetError(tr("error.saveBeforeConnecting", fields))
 
     state = load_state()
     name = display_name(path, state.get(str(path), {}), args.config_dir)
@@ -742,7 +794,7 @@ def command_connect(args: argparse.Namespace) -> None:
         split_changed = True
 
     if args.cancellable and cancel_requested():
-        emit({"ok": True, "cancelled": True, "message": f"Cancelled connection to {name}"})
+        emit({"ok": True, "cancelled": True, "message": tr("result.cancelled", name)})
     stopped = disconnect_managed(state, keep=path) if args.exclusive else []
     if modify:
         # Keep session overrides in memory. The restore below commits the
@@ -774,9 +826,9 @@ def command_connect(args: argparse.Namespace) -> None:
             # Report a failed restore without masking an activation error.
             run(["nmcli", "connection", "modify", "uuid", uuid, *restore], check=sys.exception() is None)
 
-    message = f"Connected to {name}" if connected else f"Cancelled connection to {name}"
+    message = tr("result.connected", name) if connected else tr("result.cancelled", name)
     if stopped:
-        message += f" (disconnected {', '.join(stopped)})"
+        message = tr("result.switched", message, ", ".join(stopped))
     emit({"ok": True, "message": message, "cancelled": not connected})
 
 
@@ -784,19 +836,19 @@ def command_disconnect(args: argparse.Namespace) -> None:
     path = require_config(args.config)
     record = load_state().get(str(path), {})
     if not record.get("uuid"):
-        raise WidgetError("The profile is not imported")
+        raise WidgetError(tr("error.notImported"))
     run(["nmcli", "connection", "down", "uuid", record["uuid"]])
-    emit({"ok": True, "message": f"Disconnected from {display_name(path, record, args.config_dir)}"})
+    emit({"ok": True, "message": tr("result.disconnected", display_name(path, record, args.config_dir))})
 
 
 def command_disconnect_all(_args: argparse.Namespace) -> None:
     stopped = disconnect_managed(load_state())
-    emit({"ok": True, "message": f"Disconnected {', '.join(stopped)}" if stopped else "No profile was connected"})
+    emit({"ok": True, "message": tr("result.disconnectedAll", ", ".join(stopped)) if stopped else tr("result.noConnections")})
 
 
 def ensure_directory(directory: Path) -> None:
     if directory.exists() and not directory.is_dir():
-        raise WidgetError(f"{directory} exists and is not a directory")
+        raise WidgetError(tr("error.notDirectory", directory))
     # Private: profiles in here usually reference client keys.
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -876,17 +928,16 @@ def staging_directory(directory: Path) -> Path:
 
 def add_profile_file(source: Path, directory: Path) -> list[Path]:
     if source.stat().st_size > MAX_PROFILE_BYTES:
-        raise WidgetError(f"{source.name} is too large to be an OpenVPN profile")
+        raise WidgetError(tr("error.profileSize", source.name))
     info = inspect_config(source)
-    for problem in ("Cannot read the configuration file", "Not an OpenVPN client configuration", "No remote server defined"):
-        if problem in info.problems:
-            raise WidgetError(f"{source.name}: {problem}")
+    if info.config_errors:
+        raise WidgetError(tr("error.invalidProfile", source.name, info.config_errors[0]))
 
     references = profile_references(source)
     if not references:
         target = directory / source.name
         if target.exists() and target.read_bytes() == source.read_bytes():
-            raise WidgetError(f"{source.name} is already in your profiles")
+            raise WidgetError(tr("error.duplicate", source.name))
         target = unique_path(target)
         with source.open("rb") as stream:
             copy_private(stream, target)
@@ -899,15 +950,13 @@ def add_profile_file(source: Path, directory: Path) -> list[Path]:
         relative = PurePosixPath(reference)
         referenced = (source.parent / reference).resolve()
         if ".." in relative.parts or not referenced.is_relative_to(source.parent.resolve()):
-            raise WidgetError(
-                f"{source.name} references {reference} outside its folder; copy the folder into your profiles directory instead"
-            )
+            raise WidgetError(tr("error.outsideFolder", source.name, reference))
         if not referenced.is_file():
-            raise WidgetError(f"{source.name} references {reference}, which was not found next to it")
+            raise WidgetError(tr("error.referenceMissing", source.name, reference))
         files[str(relative)] = referenced
         total += referenced.stat().st_size
     if total > MAX_IMPORT_BYTES:
-        raise WidgetError(f"{source.name} and its files are too large to import")
+        raise WidgetError(tr("error.bundleSize", source.name))
 
     staging = staging_directory(directory)
     try:
@@ -934,13 +983,13 @@ def archive_members(archive: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, Pur
             continue
         name = PurePosixPath(info.filename.replace("\\", "/"))
         if name.is_absolute() or ".." in name.parts or stat.S_ISLNK(info.external_attr >> 16):
-            raise WidgetError(f"The archive contains an unsafe path: {info.filename}")
+            raise WidgetError(tr("error.unsafePath", info.filename))
         if any(part.startswith(".") or part == "__MACOSX" for part in name.parts):
             continue
         total += info.file_size
         members.append((info, name))
     if len(members) > MAX_ARCHIVE_FILES or total > MAX_IMPORT_BYTES:
-        raise WidgetError("The archive is too large to be an OpenVPN bundle")
+        raise WidgetError(tr("error.archiveSize"))
     # Bundles often wrap everything in one folder; unwrap it so profiles sit at the top.
     tops = {name.parts[0] for _, name in members}
     if len(tops) == 1 and all(len(name.parts) > 1 for _, name in members):
@@ -954,7 +1003,7 @@ def add_profile_archive(source: Path, directory: Path) -> list[Path]:
             members = archive_members(archive)
             profiles = [name for _, name in members if len(name.parts) == 1 and name.suffix.lower() in SUPPORTED_SUFFIXES]
             if not profiles:
-                raise WidgetError(f"{source.name} has no .ovpn or .conf profile at its top level")
+                raise WidgetError(tr("error.noProfile", source.name))
             staging = staging_directory(directory)
             try:
                 for info, name in members:
@@ -966,7 +1015,7 @@ def add_profile_archive(source: Path, directory: Path) -> list[Path]:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
     except zipfile.BadZipFile as error:
-        raise WidgetError(f"{source.name} is not a valid zip archive") from error
+        raise WidgetError(tr("error.invalidZip", source.name)) from error
     return sorted(target / name.name for name in profiles)
 
 
@@ -974,9 +1023,9 @@ def command_add_profile(args: argparse.Namespace) -> None:
     directory = expand_directory(args.config_dir)
     source = expand_path(args.source).resolve()
     if not source.is_file():
-        raise WidgetError(f"{args.source} does not exist")
+        raise WidgetError(tr("error.fileMissing", args.source))
     if source.is_relative_to(directory):
-        raise WidgetError(f"{source.name} is already in your profiles directory")
+        raise WidgetError(tr("error.inDirectory", source.name))
 
     ensure_directory(directory)
     suffix = source.suffix.lower()
@@ -985,17 +1034,17 @@ def command_add_profile(args: argparse.Namespace) -> None:
     elif suffix in SUPPORTED_SUFFIXES:
         added = add_profile_file(source, directory)
     else:
-        raise WidgetError("Choose an .ovpn, .conf, or .zip file")
+        raise WidgetError(tr("error.chooseFile"))
 
     names = [default_name(path, directory) for path in added]
-    message = f"Added {names[0]}" if len(names) == 1 else f"Added {len(names)} profiles from {source.name}"
+    message = tr("result.added", names[0]) if len(names) == 1 else tr("result.addedCount", len(names), source.name)
     emit({"ok": True, "message": message, "added": [str(path) for path in added]})
 
 
 def uri_to_path(uri: str) -> str:
     parsed = urlparse(uri)
     if parsed.scheme != "file":
-        raise WidgetError("Only local files can be added")
+        raise WidgetError(tr("error.localOnly"))
     return unquote(parsed.path)
 
 
@@ -1005,18 +1054,18 @@ def file_chooser_options(token: str, folder: Path | None) -> Any:
     options = {
         "handle_token": GLib.Variant("s", token),
         "modal": GLib.Variant("b", True),
-        "accept_label": GLib.Variant("s", "Add"),
+        "accept_label": GLib.Variant("s", tr("chooser.add")),
         "filters": GLib.Variant(
             "a(sa(us))",
             [
-                ("OpenVPN profiles and bundles", [(0, "*.ovpn"), (0, "*.conf"), (0, "*.zip")]),
-                ("All files", [(0, "*")]),
+                (tr("chooser.profiles"), [(0, "*.ovpn"), (0, "*.conf"), (0, "*.zip")]),
+                (tr("chooser.all"), [(0, "*")]),
             ],
         ),
     }
     if folder and folder.is_dir():
         options["current_folder"] = GLib.Variant("ay", os.fsencode(folder) + b"\0")
-    return GLib.Variant("(ssa{sv})", ("", "Add OpenVPN profile", options))
+    return GLib.Variant("(ssa{sv})", ("", tr("chooser.title"), options))
 
 
 def pick_file() -> str:
@@ -1027,7 +1076,7 @@ def pick_file() -> str:
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
     except (ImportError, ValueError) as error:
-        raise WidgetError("The file chooser needs python-gobject (omarchy pkg add python-gobject)") from error
+        raise WidgetError(tr("error.chooserRequires")) from error
 
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -1065,7 +1114,7 @@ def pick_file() -> str:
         loop.run()
         bus.signal_unsubscribe(subscription)
     except GLib.Error as error:
-        raise WidgetError(f"Could not open the file chooser: {error.message}") from error
+        raise WidgetError(tr("error.chooserFailed", error.message)) from error
 
     if result.get("code") != 0:
         return ""
@@ -1107,10 +1156,10 @@ def delete_profile_files(path: Path, directory: Path) -> None:
 def command_delete(args: argparse.Namespace) -> None:
     path = require_config(args.config)
     if not args.config_dir:
-        raise WidgetError("The profiles directory is required to delete a profile")
+        raise WidgetError(tr("error.directoryRequired"))
     directory = expand_directory(args.config_dir)
     if path.parent != directory and path.parent.parent != directory:
-        raise WidgetError("Only profiles inside the profiles directory can be deleted")
+        raise WidgetError(tr("error.deleteOutside"))
 
     state = load_state()
     record = state.pop(str(path), {})
@@ -1121,7 +1170,7 @@ def command_delete(args: argparse.Namespace) -> None:
     secret_clear(path)
     save_state(state)
     delete_profile_files(path, directory)
-    emit({"ok": True, "message": f"Deleted {name}"})
+    emit({"ok": True, "message": tr("result.deleted", name)})
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1179,7 +1228,7 @@ def main() -> None:
     except WidgetError as error:
         emit({"ok": False, "error": str(error)}, 1)
     except Exception as error:  # Keep unexpected failures visible without exposing a traceback in the panel.
-        emit({"ok": False, "error": f"Unexpected backend error: {error}"}, 1)
+        emit({"ok": False, "error": tr("error.unexpected", error)}, 1)
 
 
 if __name__ == "__main__":

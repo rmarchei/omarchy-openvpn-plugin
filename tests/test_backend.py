@@ -20,6 +20,12 @@ module = module_from_spec(spec_from_loader(loader.name, loader))
 sys.modules[loader.name] = module
 loader.exec_module(module)
 
+
+def setUpModule():
+    # Assertions against English messages must also pass on localized desktops.
+    unittest.enterModuleContext(patch.dict(os.environ, {"OMARCHY_LANGUAGE_FILE": os.devnull}))
+
+
 CLIENT = "client\nremote vpn.example.com 1194\n"
 ENCRYPTED_PEM = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIF\n-----END ENCRYPTED PRIVATE KEY-----\n"
 PLAIN_PEM = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
@@ -42,6 +48,32 @@ class TempDirTestCase(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         return path
+
+
+class TranslationTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.language = self.write("language", "pt-BR\n")
+        self.enterContext(patch.dict(os.environ, {"OMARCHY_LANGUAGE_FILE": str(self.language)}))
+        self.enterContext(patch.object(module, "CATALOG_DIR", self.root))
+        module.translations.cache_clear()
+        self.addCleanup(module.translations.cache_clear)
+
+    def test_regional_translation_and_fallback_per_message(self):
+        self.write("en.json", json.dumps({"greeting": "Hello", "fallback": "English", "action": "Open"}))
+        self.write("pt.json", json.dumps({"greeting": "Olá", "action": "Abrir"}))
+        self.write("pt-BR.json", json.dumps({"greeting": "Oi"}))
+        self.assertEqual(module.tr("greeting"), "Oi")
+        self.assertEqual(module.tr("action"), "Abrir")
+        self.assertEqual(module.tr("fallback"), "English")
+        self.assertEqual(module.tr("unknown"), "unknown")
+
+    def test_translated_validation_uses_reordered_placeholders_once(self):
+        self.write("pt.json", json.dumps({"error.invalidClient": "Inválido", "error.invalidProfile": "%2 (%1)"}))
+        profile = self.write("test%2.ovpn", "remote vpn.example.com\n")
+        with self.assertRaises(module.WidgetError) as error:
+            module.add_profile_file(profile, self.root / "profiles")
+        self.assertEqual(str(error.exception), "Inválido (test%2.ovpn)")
 
 
 class ParsingTests(unittest.TestCase):

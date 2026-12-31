@@ -28,21 +28,44 @@ check_packages() {
   done
 }
 
+# Setup may be installing Python itself. Read the plugin catalogs with jq,
+# which Omarchy already uses to install and validate plugins.
+load_strings() {
+  local dir language_file code=en base
+  dir="$(dirname -- "${BASH_SOURCE[0]}")/../i18n"
+  language_file=${OMARCHY_LANGUAGE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/language}
+  if [[ -r $language_file ]]; then
+    read -r code < "$language_file" || true
+  fi
+  [[ $code =~ ^[a-z]{2,3}(-[A-Za-z]{2})?$ ]] || code=en
+  base=${code%%-*}
+  local files=("$dir/en.json")
+  if [[ $base != en && $base != "$code" && -f $dir/$base.json ]]; then files+=("$dir/$base.json"); fi
+  if [[ $code != en && -f $dir/$code.json ]]; then files+=("$dir/$code.json"); fi
+  catalog=$(jq -sc 'add' "${files[@]}")
+}
+
+tr_string() {
+  jq -er --arg key "$1" '.[$key]' <<<"$catalog"
+}
+
 check_packages
 case ${1:-} in
   check) echo "${missing[*]}" ;;
   setup)
+    load_strings
     if (( ${#missing[@]} )); then
-      printf 'OpenVPN Profiles needs these packages:\n  %s\n\n' "${missing[*]}"
-      gum confirm --default=false --affirmative Install --negative Cancel "Install with Omarchy?" || exit 130
+      printf '%s\n  %s\n\n' "$(tr_string setup.packages)" "${missing[*]}"
+      gum confirm --default=false --affirmative "$(tr_string setup.install)" --negative "$(tr_string action.cancel)" \
+        "$(tr_string setup.prompt)" || exit 130
       omarchy pkg add "${missing[@]}"
       check_packages
       if (( ${#missing[@]} )); then
-        echo "Still missing: ${missing[*]}" >&2
+        printf '%s\n  %s\n' "$(tr_string setup.stillMissing)" "${missing[*]}" >&2
         exit 1
       fi
     fi
-    echo "OpenVPN Profiles dependencies are installed."
+    tr_string setup.complete
     omarchy-shell rmarchei.openvpn refresh >/dev/null 2>&1 || true
     ;;
   *) echo "Usage: $0 check|setup" >&2; exit 1 ;;

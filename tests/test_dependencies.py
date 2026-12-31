@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ class DependencyTests(unittest.TestCase):
         self.home = Path(directory.name)
         self.log = self.home / "log"
         self.log.touch()
-        self.env = {"PATH": f"{self.home}:/usr/bin", "HOME": str(self.home)}
+        self.env = {"PATH": f"{self.home}:/usr/bin", "HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.home / "runtime")}
         self.stub(
             "pacman",
             """
@@ -33,6 +34,7 @@ class DependencyTests(unittest.TestCase):
             case "$*" in
               "pkg present "*) exit 1 ;;
               "pkg add "*) echo "$*" >> "$HOME/log"; : > "$HOME/missing" ;;
+              "restart shell") echo "$*" >> "$HOME/log" ;;
               "plugin "*) exit 0 ;;
               *) exit 2 ;;
             esac
@@ -51,20 +53,21 @@ class DependencyTests(unittest.TestCase):
         (self.home / "missing").write_text("\n".join(packages) + "\n")
 
     def run_script(self, *args):
-        return subprocess.run(args, cwd=self.home, env=self.env, text=True, capture_output=True, check=False)
+        return subprocess.run(args, cwd=self.home, env=self.env, text=True, capture_output=True, check=False, timeout=10)
 
     def test_check_is_read_only_and_only_lists_known_packages(self):
         self.assertEqual(self.run_script(HELPER, "check").stdout.strip(), "")
-        self.missing("networkmanager-openvpn", "unrelated", "openvpn")
+        self.missing("networkmanager-vpn-plugin-openvpn", "unrelated", "openvpn")
         result = self.run_script(HELPER, "check")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "openvpn networkmanager-openvpn")
+        self.assertEqual(result.stdout.strip(), "openvpn networkmanager-vpn-plugin-openvpn")
         self.assertEqual(self.log.read_text(), "")
+        self.assertFalse((self.home / "runtime").exists())
 
-    def test_alternate_secret_service_and_headless_plugin_are_accepted(self):
-        self.missing("gnome-keyring", "networkmanager-openvpn")
+    def test_alternate_secret_service_and_bundled_plugin_are_accepted(self):
+        self.missing("gnome-keyring", "networkmanager-vpn-plugin-openvpn")
         self.stub("busctl", "echo 'org.freedesktop.secrets 42 Keyring'")
-        self.stub("omarchy", '[ "$*" = "pkg present networkmanager-vpn-plugin-openvpn" ]')
+        self.stub("omarchy", '[ "$*" = "pkg present networkmanager-openvpn" ]')
         result = self.run_script(HELPER, "check")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.strip(), "")
@@ -76,6 +79,25 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("openvpn", result.stdout)
         self.assertIn("confirm --default=false", self.log.read_text())
         self.assertNotIn("pkg add", self.log.read_text())
+        self.assertEqual(self.run_script(HELPER, "check").returncode, 0)
+
+    def test_second_setup_is_blocked_while_first_prompt_is_open(self):
+        self.missing("networkmanager-vpn-plugin-openvpn")
+        self.stub("gum", 'echo ready >&2; read -r answer; test "$answer" = yes')
+        with subprocess.Popen(
+            [HELPER, "setup"], cwd=self.home, env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as first:
+            try:
+                self.assertTrue(select.select([first.stderr], [], [], 5)[0])
+                self.assertEqual(first.stderr.readline().strip(), "ready")
+                self.assertEqual(self.run_script(HELPER, "check").returncode, 75)
+                self.assertEqual(self.run_script(HELPER, "setup").returncode, 130)
+                self.assertEqual(self.log.read_text(), "")
+            finally:
+                first.communicate("yes\n", timeout=5)
+        self.assertEqual(first.returncode, 0)
+        self.assertEqual(self.log.read_text().splitlines(), ["pkg add networkmanager-vpn-plugin-openvpn", "rmarchei.openvpn refresh"])
+        self.assertEqual(self.run_script(HELPER, "check").returncode, 0)
 
     def test_setup_prompt_uses_language_and_english_fallback(self):
         self.missing("openvpn")
@@ -87,7 +109,9 @@ class DependencyTests(unittest.TestCase):
         catalogs.mkdir()
         (catalogs / "en.json").write_bytes((ROOT / "i18n/en.json").read_bytes())
         (catalogs / "pt.json").write_text('{"setup.install":"Instalar"}')
-        (catalogs / "pt-BR.json").write_text('{"setup.prompt":"Instalar com o Omarchy?"}')
+        (catalogs / "pt-BR.json").write_text(
+            '{"setup.prompt":"Instalar com o Omarchy?", "setup.install":"", "action.cancel":null, "setup.packages":false}'
+        )
         self.env["OMARCHY_LANGUAGE_FILE"] = str(self.home / "language")
         (self.home / "language").write_text("pt-BR\n")
         self.assertEqual(self.run_script(installed, "setup").returncode, 130)
@@ -128,3 +152,12 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("openvpn", result.stdout)
         self.assertNotIn("pkg add", self.log.read_text())
         self.assertEqual(english.read_bytes(), (ROOT / "i18n/en.json").read_bytes())
+
+    def test_update_still_restarts_after_a_failed_package_check(self):
+        self.assertEqual(self.run_script(ROOT / "install.sh").returncode, 0)
+        self.log.write_text("")
+        self.stub("pacman", "exit 1")
+        result = self.run_script(ROOT / "install.sh", "--update", "--restart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Could not check installed packages", result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["shell rescanPlugins", "restart shell"])

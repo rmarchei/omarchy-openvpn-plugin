@@ -3,7 +3,9 @@ set -euo pipefail
 
 # Both the panel and install.sh use this list. Check the local package database
 # in one pass, without refreshing repositories or asking for privileges.
-packages=(python python-gobject xdg-desktop-portal-gtk openvpn networkmanager networkmanager-openvpn libsecret gnome-keyring)
+packages=(python python-gobject xdg-desktop-portal-gtk openvpn networkmanager networkmanager-vpn-plugin-openvpn libsecret gnome-keyring)
+lock_dir=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/omarchy-openvpn-plugin
+lock_file=$lock_dir/setup.lock
 
 check_packages() {
   local result package
@@ -16,8 +18,8 @@ check_packages() {
   fi
   for package in "${packages[@]}"; do
     grep -Fxq "$package" <<<"$result" || continue
-    # The headless plugin is enough for nmcli. Respect alternate keyrings too.
-    if [[ $package == networkmanager-openvpn ]] && omarchy pkg present networkmanager-vpn-plugin-openvpn; then
+    # Also accept older installations that bundle the plugin with the editor.
+    if [[ $package == networkmanager-vpn-plugin-openvpn ]] && omarchy pkg present networkmanager-openvpn; then
       continue
     fi
     if [[ $package == gnome-keyring ]] && busctl --user --no-legend list 2>/dev/null |
@@ -42,17 +44,29 @@ load_strings() {
   local files=("$dir/en.json")
   if [[ $base != en && $base != "$code" && -f $dir/$base.json ]]; then files+=("$dir/$base.json"); fi
   if [[ $code != en && -f $dir/$code.json ]]; then files+=("$dir/$code.json"); fi
-  catalog=$(jq -sc 'add' "${files[@]}")
+  catalog=$(jq -sc 'map(with_entries(select(.value | type == "string" and length > 0))) | add' "${files[@]}")
 }
 
 tr_string() {
   jq -er --arg key "$1" '.[$key]' <<<"$catalog"
 }
 
-check_packages
 case ${1:-} in
-  check) echo "${missing[*]}" ;;
+  check)
+    # Probe an existing lock read-only. Exit 75 means setup is in progress.
+    if [[ -f $lock_file ]]; then
+      flock -sn -E 75 9 9<"$lock_file"
+    fi
+    check_packages
+    echo "${missing[*]}"
+    ;;
   setup)
+    # Hold the lock through confirmation, installation and verification.
+    # A second launch exits like a cancelled prompt, without a failure dialog.
+    (umask 077; mkdir -p -- "$lock_dir")
+    exec 9>>"$lock_file"
+    flock -n -E 130 9
+    check_packages
     load_strings
     if (( ${#missing[@]} )); then
       printf '%s\n  %s\n\n' "$(tr_string setup.packages)" "${missing[*]}"
@@ -66,6 +80,7 @@ case ${1:-} in
       fi
     fi
     tr_string setup.complete
+    exec 9>&-
     omarchy-shell rmarchei.openvpn refresh >/dev/null 2>&1 || true
     ;;
   *) echo "Usage: $0 check|setup" >&2; exit 1 ;;

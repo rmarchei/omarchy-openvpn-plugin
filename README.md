@@ -45,7 +45,7 @@ The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. I
 - Omarchy 4.x (Quickshell plugin API)
 - The system Python, `/usr/bin/python3` 3.14+, which is what Omarchy ships. The backend uses it explicitly, so mise, pyenv or Homebrew Pythons earlier on your `PATH` don't matter.
 - NetworkManager, running (`systemctl is-active NetworkManager`)
-- `openvpn` and `networkmanager-openvpn`
+- `openvpn` and `networkmanager-vpn-plugin-openvpn`. The widget works without the graphical connection editor. Existing `networkmanager-openvpn` installations are supported.
 - `libsecret` (for `secret-tool`) and a running Secret Service provider such as GNOME Keyring for profiles that use a password or an encrypted key.
 - `python-gobject` for profile updates and the **Add profile** file chooser, plus `xdg-desktop-portal-gtk` for the chooser. Both ship with Omarchy.
 
@@ -57,14 +57,14 @@ The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. I
 omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enable
 ```
 
-Click the shield in the bar. If packages are missing, Omarchy automatically opens a floating terminal with the list. Choose **Install** to let `omarchy pkg add` install just those packages. You may be asked for your password. The widget checks again and refreshes when installation succeeds.
+Open the panel from the bar or a keyboard shortcut. It checks for missing packages and lists them above **Install packages…**. Click the button or press `r` to open a floating terminal. Choose **Install** to let `omarchy pkg add` install only the missing packages. You may be asked for your password.
 
-Loading the shell never starts an installation. If you cancel or setup fails, open the panel and press `r` to retry. Setup leaves running services and VPN connections alone.
+The widget checks again after installation and enables **Add profile** when setup is complete. If the check fails, click **Retry check**. If you cancel installation, reopen the panel to try again. Only one setup prompt can run at a time.
 
 For a single terminal command that installs OpenVPN support on a standard Omarchy system before enabling the widget, use this instead.
 
 ```bash
-omarchy pkg add openvpn networkmanager-openvpn && omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enable
+omarchy pkg add openvpn networkmanager-vpn-plugin-openvpn && omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enable
 ```
 
 ### From a clone

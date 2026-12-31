@@ -74,9 +74,14 @@ if [[ $MODE == update ]]; then
   fi
   omarchy plugin validate "$DESTINATION"
   omarchy-shell shell rescanPlugins 2>/dev/null || true
-  missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check)
-  if [[ -n $missing ]]; then
-    echo "Open OpenVPN Profiles to install missing packages: $missing"
+  if missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check); then
+    if [[ -n $missing ]]; then
+      echo "Open OpenVPN Profiles to install missing packages: $missing"
+    fi
+  elif [[ $? == 75 ]]; then
+    echo "Package setup is already in progress." >&2
+  else
+    echo "Could not check installed packages. Open OpenVPN Profiles to retry." >&2
   fi
   echo "OpenVPN Profiles updated in place."
   finish

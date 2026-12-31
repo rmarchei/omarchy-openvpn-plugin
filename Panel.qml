@@ -44,9 +44,15 @@ Panel {
   property string optionsPath: ""
   property bool refreshPending: false
   property string missingPackages: ""
+  property bool packagesChecked: false
   property bool packageCheckFailed: false
-  property bool setupOffered: false
-  property bool offerSetup: false
+  property bool setupBusy: false
+  property bool installRequested: false
+  readonly property bool showSetup: !packagesChecked || packageCheckFailed || setupBusy || missingPackages !== ""
+  // Keep the connection status available if only the file chooser or editor is missing.
+  readonly property bool missingBackend: missingPackages.split(" ").some(name => ["python", "networkmanager", "libsecret"].includes(name))
+  readonly property bool canAddProfile: !showSetup && !packageCheck.running && !pickProcess.running && !actionProcess.running
+  readonly property bool showEmptyState: !showSetup && profiles.length === 0 && shownError === ""
   property string editPath: ""
   property string editName: ""
   property var editFields: []
@@ -61,7 +67,7 @@ Panel {
   // list errors until the backend answers a refresh again.
   property string errorMessage: ""
   property string listErrorMessage: ""
-  readonly property string shownError: errorMessage !== "" ? errorMessage : listErrorMessage
+  readonly property string shownError: errorMessage !== "" ? errorMessage : (showSetup && opened ? "" : listErrorMessage)
   property string actionKind: ""
   property string actionPath: ""
   property bool cancelling: false
@@ -88,10 +94,14 @@ Panel {
     }
   }
 
-  function refresh(checkPackages) {
-    // Check on open and manual refresh, never on the periodic VPN poll.
-    if (checkPackages && !packageCheck.running) packageCheck.running = true
-    if (listProcess.running) return
+  function refresh(checkPackages, installIfMissing) {
+    if (checkPackages) {
+      if (packageCheck.running) return
+      installRequested = installIfMissing === true
+      packageCheck.running = true
+      return
+    }
+    if (listProcess.running || packageCheck.running || setupBusy || missingBackend) return
     listProcess.command = [helperPath, "list", "--config-dir", configDirectory]
     listProcess.running = true
   }
@@ -284,7 +294,7 @@ Panel {
   // copied into the profiles directory by the add-profile action. The panel
   // steps aside while the dialog is up and comes back with the result.
   function addProfile() {
-    if (pickProcess.running || actionProcess.running) return
+    if (!canAddProfile) return
     closeEditors()
     pickProcess.running = true
     close()
@@ -344,7 +354,7 @@ Panel {
     if (opened) {
       refresh(true)
     } else {
-      offerSetup = false
+      installRequested = false
       message = ""
       errorMessage = ""
       traffic = ({})
@@ -375,17 +385,20 @@ Panel {
     command: [root.dependenciesPath, "check"]
     stdout: StdioCollector { id: packageOutput; waitForEnd: true }
     onExited: function(exitCode) {
-      root.packageCheckFailed = exitCode !== 0
+      const install = root.installRequested && root.opened
+      root.installRequested = false
+      root.setupBusy = exitCode === 75
+      root.packageCheckFailed = exitCode !== 0 && !root.setupBusy
       root.missingPackages = exitCode === 0 ? packageOutput.text.trim() : ""
-      // Only a deliberate click or retry may open the installer. Shell
-      // loading, polling, previews and IPC refreshes must stay quiet.
-      if (root.opened && root.offerSetup && root.missingPackages !== "") {
-        root.setupOffered = true
+      root.packagesChecked = true
+      // Only the install button or an explicit keyboard retry can launch setup.
+      if (install && root.missingPackages !== "") {
         root.close()
         Util.execArgv(["omarchy-launch-floating-terminal-with-presentation",
           Util.shellQuote(root.dependenciesPath) + " setup"])
+      } else {
+        Qt.callLater(root.refresh)
       }
-      root.offerSetup = false
     }
   }
 
@@ -522,7 +535,8 @@ Panel {
     repeat: true
     running: true
     triggeredOnStart: true
-    onTriggered: root.refresh()
+    // Detect a cancelled installation even if the terminal closed without an IPC refresh.
+    onTriggered: root.refresh(root.setupBusy)
   }
 
   BarIconButton {
@@ -535,10 +549,7 @@ Panel {
     active: root.shownError !== ""
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.refresh(true)
-      else {
-        root.offerSetup = !root.opened && !root.setupOffered
-        root.toggle()
-      }
+      else root.toggle()
     }
   }
 
@@ -563,8 +574,7 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
         if (text === "r" || text === "R") {
-          root.offerSetup = root.missingPackages !== "" || root.packageCheckFailed
-          root.refresh(true)
+          root.refresh(true, root.missingPackages !== "" || root.packageCheckFailed)
         } else if (text === "a" || text === "A") root.addProfile()
       }
 
@@ -622,13 +632,40 @@ Panel {
             }
           }
 
-          InfoLabel {
-            visible: root.missingPackages !== "" || root.packageCheckFailed
+          Column {
+            visible: root.showSetup
             width: parent.width
-            text: root.packageCheckFailed ? strings.t("setup.checkFailed")
-              : strings.t("setup.retry").arg(root.missingPackages.split(" ").join(", "))
-            wrapMode: Text.WordWrap
-            horizontalAlignment: Text.AlignHCenter
+            spacing: Style.space(8)
+
+            InfoLabel {
+              width: parent.width
+              text: !root.packagesChecked ? strings.t("setup.checking")
+                : root.setupBusy ? strings.t("setup.busy")
+                : root.packageCheckFailed ? strings.t("setup.checkFailed")
+                : strings.t("setup.missing")
+              wrapMode: Text.Wrap
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            InfoValue {
+              visible: root.missingPackages !== ""
+              width: parent.width
+              text: root.missingPackages.split(" ").join("\n")
+              wrapMode: Text.Wrap
+              elide: Text.ElideNone
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Button {
+              anchors.horizontalCenter: parent.horizontalCenter
+              visible: root.packagesChecked && !root.setupBusy
+              enabled: !packageCheck.running && !actionProcess.running && !pickProcess.running
+              text: root.packageCheckFailed ? strings.t("setup.retryCheck") : strings.t("setup.installPackages")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              bordered: true
+              onClicked: root.refresh(true, !root.packageCheckFailed)
+            }
           }
 
           Text {
@@ -642,9 +679,11 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          PanelSeparator { width: parent.width; foreground: root.foreground }
+          PanelSeparator { visible: profileHeader.visible; width: parent.width; foreground: root.foreground }
 
           RowLayout {
+            id: profileHeader
+            visible: !root.showSetup || root.profiles.length > 0
             width: parent.width
             spacing: Style.space(8)
 
@@ -657,8 +696,8 @@ Panel {
             }
 
             PanelActionButton {
-              visible: root.profiles.length > 0
-              enabled: !pickProcess.running && !actionProcess.running
+              visible: !root.showSetup && root.profiles.length > 0
+              enabled: root.canAddProfile
               iconText: "󰐕"
               tooltipText: strings.t("action.addFiles")
               foreground: root.foreground
@@ -669,7 +708,7 @@ Panel {
           }
 
           Text {
-            visible: root.profiles.length === 0 && root.shownError === ""
+            visible: root.showEmptyState
             textFormat: Text.PlainText
             width: parent.width
             text: strings.t("profiles.empty").arg(root.configDirectory)
@@ -681,13 +720,13 @@ Panel {
           }
 
           Button {
-            visible: root.profiles.length === 0 && root.shownError === ""
+            visible: root.showEmptyState
             anchors.horizontalCenter: parent.horizontalCenter
             text: pickProcess.running ? strings.t("action.choosing") : strings.t("action.add")
             foreground: root.foreground
             fontFamily: root.fontFamily
             bordered: true
-            enabled: !pickProcess.running && !actionProcess.running
+            enabled: root.canAddProfile
             onClicked: root.addProfile()
           }
 

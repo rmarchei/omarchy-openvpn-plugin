@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "rmarchei.openvpn",
   "name": "OpenVPN Profiles",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "rmarchei",
   "license": "MIT",
   "description": "Manage multiple NetworkManager OpenVPN profiles from the Omarchy bar, with password, certificate, and certificate + password authentication backed by the system keyring.",

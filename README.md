@@ -2,7 +2,7 @@
 
 An [Omarchy](https://omarchy.org/) bar widget that manages multiple OpenVPN profiles through NetworkManager. It supports username/password, client certificates (PEM or PKCS#12, including encrypted keys), and both together. All secrets stay in the system keyring.
 
-![Omarchy bar and OpenVPN panel showing Example VPN connected, with traffic statistics, tunnel IP, session duration, and server](preview.png)
+![Checked shield in the Omarchy bar and Example VPN panel with live traffic, tunnel IP, session duration, and server](preview.png)
 
 Inspired by and based on [debba/omarchy-openvpn-widget](https://github.com/debba/omarchy-openvpn-widget).
 
@@ -112,6 +112,8 @@ The shell notices changed plugin files and rebuilds the widget, but it rebuilds 
 2. Each profile in the panel shows its auth type and whether it is ready.
 3. Click a profile, or its connect icon. If secrets are missing, the panel asks for exactly the fields that profile needs and saves them to the keyring before connecting.
 
+The shield in the bar and panel header shows a check mark when at least one VPN is connected. It stays outlined while the first connection is starting. The bar icon changes to the theme’s urgent color if an error occurs.
+
 Middle-click the bar icon, or press `r` in the panel, to refresh.
 
 ### Profile actions
@@ -166,9 +168,12 @@ python -m unittest discover -s tests -v
 ruff check .
 ruff format --check .
 omarchy plugin validate .
+scripts/lint-qml
 ```
 
-CI runs the tests on Python 3.14 and 3.15, plus both ruff checks.
+CI runs the backend tests on Python 3.14 and 3.15 and checks linting and formatting with Ruff. A separate Arch Linux job validates the plugin and runs `qmllint` with Quickshell and Omarchy 4.6.3. QML syntax and import errors fail the job. Other warnings remain visible in the log.
+
+Locally, `scripts/lint-qml` uses the Omarchy modules in `/usr/share/omarchy` by default. Set `OMARCHY_PATH` to the root of an Omarchy checkout to use that version.
 
 The backend can be run on its own:
 

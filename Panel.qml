@@ -90,9 +90,14 @@ Panel {
     return connected ? "󰕥" : "󰒙"
   }
 
+  // The host controls the text format of shared headers and tooltips.
+  function sharedLabel(value) {
+    return String(value).replace(/</g, "‹").replace(/>/g, "›")
+  }
+
   function heroTitle() {
     if (activeProfiles.length === 0) return "OpenVPN"
-    return activeProfiles.map(function(profile) { return profile.name }).join(" · ")
+    return activeProfiles.map(function(profile) { return sharedLabel(profile.name) }).join(" · ")
   }
 
   function heroMeta() {
@@ -556,6 +561,7 @@ Panel {
           Text {
             visible: root.message !== "" || root.shownError !== ""
             width: parent.width
+            textFormat: Text.PlainText
             text: root.shownError !== "" ? root.shownError : root.message
             color: root.shownError !== "" ? root.urgent : root.dim
             font.family: root.fontFamily
@@ -591,6 +597,7 @@ Panel {
 
           Text {
             visible: root.profiles.length === 0 && root.shownError === ""
+            textFormat: Text.PlainText
             width: parent.width
             text: "No profiles in " + root.configDirectory + " yet. Add an .ovpn, .conf or .zip bundle, or copy files there."
             color: root.dim
@@ -672,6 +679,7 @@ Panel {
 
                       Text {
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: profileItem.modelData.name
                         color: root.foreground
                         font.family: root.fontFamily
@@ -681,6 +689,7 @@ Panel {
                       }
                       Text {
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: root.authLabel(profileItem.modelData) + " · " + root.statusLabel(profileItem.modelData)
                         color: profileItem.modelData.problems.length > 0 && !profileItem.live ? root.urgent : root.dim
                         font.family: root.fontFamily
@@ -724,7 +733,9 @@ Panel {
                       visible: !profileItem.live
                       enabled: !actionProcess.running
                       iconText: "󰆴"
-                      tooltipText: profileItem.confirmingDelete ? "Click again to delete " + profileItem.modelData.relativePath : "Delete profile"
+                      tooltipText: profileItem.confirmingDelete
+                        ? "Click again to delete " + root.sharedLabel(profileItem.modelData.relativePath)
+                        : "Delete profile"
                       foreground: profileItem.confirmingDelete ? root.urgent : root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
@@ -827,7 +838,7 @@ Panel {
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
             PanelSectionHeader {
-              text: (root.editFields.length === 1 && root.needs("cert-pass") ? "KEY PASSPHRASE · " : "CREDENTIALS · ") + root.editName.toUpperCase()
+              text: (root.editFields.length === 1 && root.needs("cert-pass") ? "KEY PASSPHRASE · " : "CREDENTIALS · ") + root.sharedLabel(root.editName.toUpperCase())
               foreground: root.foreground
               fontFamily: root.fontFamily
             }

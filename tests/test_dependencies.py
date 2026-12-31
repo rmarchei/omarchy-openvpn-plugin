@@ -1,0 +1,110 @@
+"""Exercise package setup without changing the machine or the running shell."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).parents[1]
+HELPER = ROOT / "scripts/openvpn-dependencies"
+
+
+class DependencyTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.log = self.home / "log"
+        self.log.touch()
+        self.env = {"PATH": f"{self.home}:/usr/bin", "HOME": str(self.home)}
+        self.stub(
+            "pacman",
+            """
+            [ "$1" = -T ] || exit 2
+            [ -s "$HOME/missing" ] || exit 0
+            cat "$HOME/missing"
+            exit 127
+            """,
+        )
+        self.stub(
+            "omarchy",
+            """
+            case "$*" in
+              "pkg present "*) exit 1 ;;
+              "pkg add "*) echo "$*" >> "$HOME/log"; : > "$HOME/missing" ;;
+              "plugin "*) exit 0 ;;
+              *) exit 2 ;;
+            esac
+            """,
+        )
+        self.stub("gum", 'echo "$*" >> "$HOME/log"; exit 1')
+        self.stub("busctl", "exit 1")
+        self.stub("omarchy-shell", 'echo "$*" >> "$HOME/log"')
+
+    def stub(self, name, body):
+        script = self.home / name
+        script.write_text("#!/bin/sh\n" + body + "\n")
+        script.chmod(0o755)
+
+    def missing(self, *packages):
+        (self.home / "missing").write_text("\n".join(packages) + "\n")
+
+    def run_script(self, *args):
+        return subprocess.run(args, cwd=self.home, env=self.env, text=True, capture_output=True, check=False)
+
+    def test_check_is_read_only_and_only_lists_known_packages(self):
+        self.assertEqual(self.run_script(HELPER, "check").stdout.strip(), "")
+        self.missing("networkmanager-openvpn", "unrelated", "openvpn")
+        result = self.run_script(HELPER, "check")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "openvpn networkmanager-openvpn")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_alternate_secret_service_and_headless_plugin_are_accepted(self):
+        self.missing("gnome-keyring", "networkmanager-openvpn")
+        self.stub("busctl", "echo 'org.freedesktop.secrets 42 Keyring'")
+        self.stub("omarchy", '[ "$*" = "pkg present networkmanager-vpn-plugin-openvpn" ]')
+        result = self.run_script(HELPER, "check")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_cancel_stops_before_package_install(self):
+        self.missing("openvpn")
+        result = self.run_script(HELPER, "setup")
+        self.assertEqual(result.returncode, 130)
+        self.assertIn("openvpn", result.stdout)
+        self.assertIn("confirm --default=false", self.log.read_text())
+        self.assertNotIn("pkg add", self.log.read_text())
+
+    def test_setup_installs_only_missing_packages_and_refreshes(self):
+        self.missing("openvpn")
+        self.stub("gum", "exit 0")
+        result = self.run_script(HELPER, "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["pkg add openvpn", "rmarchei.openvpn refresh"])
+        self.assertEqual(self.run_script(HELPER, "check").stdout.strip(), "")
+
+    def test_failed_check_install_or_verification_never_reports_success(self):
+        self.missing("openvpn")
+        self.stub("gum", "exit 0")
+        for install_code in (1, 0):
+            self.stub("omarchy", f"exit {install_code}")
+            self.assertNotEqual(self.run_script(HELPER, "setup").returncode, 0)
+        self.stub("pacman", "exit 1")
+        self.assertNotEqual(self.run_script(HELPER, "setup").returncode, 0)
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_clone_installs_helper_and_update_only_warns(self):
+        self.missing("openvpn")
+        result = self.run_script(ROOT / "install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pkg add openvpn", self.log.read_text())
+        installed = self.home / ".config/omarchy/plugins/rmarchei.openvpn/scripts/openvpn-dependencies"
+        self.assertTrue(os.access(installed, os.X_OK))
+        self.missing("openvpn")
+        self.log.write_text("")
+        result = self.run_script(ROOT / "install.sh", "--update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("openvpn", result.stdout)
+        self.assertNotIn("pkg add", self.log.read_text())

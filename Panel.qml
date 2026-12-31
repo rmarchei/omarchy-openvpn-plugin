@@ -18,7 +18,9 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property string helperPath: String(Qt.resolvedUrl("scripts/openvpn-plugin")).replace(/^file:\/\//, "")
+  readonly property string scriptsDir: decodeURIComponent(String(Qt.resolvedUrl("scripts/")).replace(/^file:\/\//, ""))
+  readonly property string helperPath: scriptsDir + "openvpn-plugin"
+  readonly property string dependenciesPath: scriptsDir + "openvpn-dependencies"
   readonly property string configDirectory: String(setting("configDirectory", "~/.config/openvpn"))
   readonly property int refreshIntervalSec: Math.max(5, Number(setting("refreshIntervalSec", 10)) || 10)
   readonly property bool singleConnection: setting("singleConnection", true) !== false
@@ -32,6 +34,10 @@ Panel {
   readonly property bool connecting: actionKind === "connect" || activeProfiles.some(function(profile) { return profile.state === "activating" })
 
   property var profiles: []
+  property string missingPackages: ""
+  property bool packageCheckFailed: false
+  property bool setupOffered: false
+  property bool offerSetup: false
   property string editPath: ""
   property string editName: ""
   property var editFields: []
@@ -72,7 +78,9 @@ Panel {
     }
   }
 
-  function refresh() {
+  function refresh(checkPackages) {
+    // Check on open and manual refresh, never on the periodic VPN poll.
+    if (checkPackages && !packageCheck.running) packageCheck.running = true
     if (listProcess.running) return
     listProcess.command = [helperPath, "list", "--config-dir", configDirectory]
     listProcess.running = true
@@ -280,8 +288,9 @@ Panel {
   onOpenedChanged: {
     deletePath = ""
     if (opened) {
-      refresh()
+      refresh(true)
     } else {
+      offerSetup = false
       message = ""
       errorMessage = ""
       traffic = ({})
@@ -303,8 +312,27 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function refresh(): string { root.refresh(); return "ok" }
+    function refresh(): string { root.refresh(true); return "ok" }
     function disconnectAll(): string { root.runAction("disconnect-all", ""); return "ok" }
+  }
+
+  Process {
+    id: packageCheck
+    command: [root.dependenciesPath, "check"]
+    stdout: StdioCollector { id: packageOutput; waitForEnd: true }
+    onExited: function(exitCode) {
+      root.packageCheckFailed = exitCode !== 0
+      root.missingPackages = exitCode === 0 ? packageOutput.text.trim() : ""
+      // Only a deliberate click or retry may open the installer. Shell
+      // loading, polling, previews and IPC refreshes must stay quiet.
+      if (root.opened && root.offerSetup && root.missingPackages !== "") {
+        root.setupOffered = true
+        root.close()
+        Util.execArgv(["omarchy-launch-floating-terminal-with-presentation",
+          Util.shellQuote(root.dependenciesPath) + " setup"])
+      }
+      root.offerSetup = false
+    }
   }
 
   Process {
@@ -431,8 +459,11 @@ Panel {
     // the glyph alone shows whether a profile is connected.
     active: root.shownError !== ""
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.MiddleButton) root.refresh()
-      else root.toggle()
+      if (buttonCode === Qt.MiddleButton) root.refresh(true)
+      else {
+        root.offerSetup = !root.opened && !root.setupOffered
+        root.toggle()
+      }
     }
   }
 
@@ -453,8 +484,10 @@ Panel {
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
-        if (text === "r" || text === "R") root.refresh()
-        else if (text === "a" || text === "A") root.addProfile()
+        if (text === "r" || text === "R") {
+          root.offerSetup = root.missingPackages !== ""
+          root.refresh(true)
+        } else if (text === "a" || text === "A") root.addProfile()
       }
 
       Flickable {
@@ -509,6 +542,15 @@ Panel {
                 }
               }
             }
+          }
+
+          InfoLabel {
+            visible: root.missingPackages !== "" || root.packageCheckFailed
+            width: parent.width
+            text: root.packageCheckFailed ? "Could not check installed packages. Press R to retry."
+              : "Press R to install the missing packages (" + root.missingPackages.split(" ").join(", ") + ")."
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
           }
 
           Text {

@@ -27,8 +27,7 @@ for argument in "$@"; do
 done
 
 PLUGIN_ID="rmarchei.openvpn"
-PACKAGES=(python python-gobject xdg-desktop-portal-gtk openvpn networkmanager networkmanager-openvpn libsecret gnome-keyring)
-PLUGIN_FILES=(manifest.json Panel.qml LICENSE scripts/openvpn-plugin)
+PLUGIN_FILES=(manifest.json Panel.qml LICENSE scripts/openvpn-plugin scripts/openvpn-dependencies)
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 DESTINATION="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
 
@@ -40,7 +39,7 @@ copy_plugin_files() {
     cp -- "$SOURCE_DIR/$file" "$DESTINATION/$file.new"
     mv -f -- "$DESTINATION/$file.new" "$DESTINATION/$file"
   done
-  chmod +x "$DESTINATION/scripts/openvpn-plugin"
+  chmod +x "$DESTINATION/scripts/openvpn-plugin" "$DESTINATION/scripts/openvpn-dependencies"
 }
 
 # The shell's hot reload keeps serving an already loaded plugin's old QML (it
@@ -74,8 +73,9 @@ if [[ $MODE == update ]]; then
   fi
   omarchy plugin validate "$DESTINATION"
   omarchy-shell shell rescanPlugins 2>/dev/null || true
-  if omarchy-pkg-missing "${PACKAGES[@]}"; then
-    echo "Some dependencies are missing; install them with: omarchy pkg add ${PACKAGES[*]}"
+  missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check)
+  if [[ -n $missing ]]; then
+    echo "Open OpenVPN Profiles to install missing packages: $missing"
   fi
   echo "OpenVPN Profiles updated in place."
   finish
@@ -87,8 +87,12 @@ if (( ! SAME_DIR )) && [[ -e "$DESTINATION" || -L "$DESTINATION" ]] && [[ $MODE 
   exit 1
 fi
 
-echo "Installing OpenVPN and NetworkManager integration..."
-omarchy pkg add "${PACKAGES[@]}"
+missing=$("$SOURCE_DIR/scripts/openvpn-dependencies" check)
+if [[ -n $missing ]]; then
+  echo "Installing OpenVPN and NetworkManager integration..."
+  read -r -a packages <<<"$missing"
+  omarchy pkg add "${packages[@]}"
+fi
 
 if (( ! SAME_DIR )); then
   mkdir -p -- "$(dirname -- "$DESTINATION")"
@@ -100,7 +104,7 @@ if (( ! SAME_DIR )); then
   copy_plugin_files
 fi
 
-chmod +x "$DESTINATION/scripts/openvpn-plugin"
+chmod +x "$DESTINATION/scripts/openvpn-plugin" "$DESTINATION/scripts/openvpn-dependencies"
 omarchy plugin validate "$DESTINATION"
 omarchy-shell shell rescanPlugins
 omarchy plugin enable "$PLUGIN_ID" --section right

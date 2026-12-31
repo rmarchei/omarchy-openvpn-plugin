@@ -47,14 +47,8 @@ The local state file is `~/.local/state/omarchy-openvpn-plugin/profiles.json`. I
 - The system Python, `/usr/bin/python3` 3.14+, which is what Omarchy ships. The backend uses it explicitly, so mise, pyenv or Homebrew Pythons earlier on your `PATH` don't matter.
 - NetworkManager, running (`systemctl is-active NetworkManager`)
 - `openvpn` and `networkmanager-openvpn`
-- `libsecret` (for `secret-tool`) and a running Secret Service provider such as GNOME Keyring. Only needed for profiles that use a password or an encrypted key.
+- `libsecret` (for `secret-tool`) and a running Secret Service provider such as GNOME Keyring for profiles that use a password or an encrypted key.
 - `python-gobject` and `xdg-desktop-portal-gtk`, for the **Add profile** file chooser. Both ship with Omarchy.
-
-On Omarchy:
-
-```bash
-omarchy pkg add openvpn networkmanager networkmanager-openvpn libsecret gnome-keyring python-gobject xdg-desktop-portal-gtk
-```
 
 ## Installation
 
@@ -62,6 +56,16 @@ omarchy pkg add openvpn networkmanager networkmanager-openvpn libsecret gnome-ke
 
 ```bash
 omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enable
+```
+
+Click the shield in the bar. If packages are missing, Omarchy automatically opens a floating terminal with the list. Choose **Install** to let `omarchy pkg add` install just those packages. You may be asked for your password. The widget checks again and refreshes when installation succeeds.
+
+Loading the shell never starts an installation. If you cancel or setup fails, open the panel and press `r` to retry. Setup leaves running services and VPN connections alone.
+
+For a single terminal command that installs OpenVPN support on a standard Omarchy system before enabling the widget, use this instead.
+
+```bash
+omarchy pkg add openvpn networkmanager-openvpn && omarchy plugin add https://github.com/rmarchei/omarchy-openvpn-plugin.git --enable
 ```
 
 ### From a clone

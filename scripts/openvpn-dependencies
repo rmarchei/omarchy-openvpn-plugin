@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Both the panel and install.sh use this list. Check the local package database
+# in one pass, without refreshing repositories or asking for privileges.
+packages=(python python-gobject xdg-desktop-portal-gtk openvpn networkmanager networkmanager-openvpn libsecret gnome-keyring)
+
+check_packages() {
+  local result package
+  missing=()
+  # pacman -T prints unsatisfied dependencies, returning 127 if any are missing.
+  if result=$(pacman -T -- "${packages[@]}"); then
+    return 0
+  else
+    [[ $? == 127 && -n $result ]] || return 1
+  fi
+  for package in "${packages[@]}"; do
+    grep -Fxq "$package" <<<"$result" || continue
+    # The headless plugin is enough for nmcli. Respect alternate keyrings too.
+    if [[ $package == networkmanager-openvpn ]] && omarchy pkg present networkmanager-vpn-plugin-openvpn; then
+      continue
+    fi
+    if [[ $package == gnome-keyring ]] && busctl --user --no-legend list 2>/dev/null |
+      grep '^org\.freedesktop\.secrets[[:space:]]' >/dev/null; then
+      continue
+    fi
+    missing+=("$package")
+  done
+}
+
+check_packages
+case ${1:-} in
+  check) echo "${missing[*]}" ;;
+  setup)
+    if (( ${#missing[@]} )); then
+      printf 'OpenVPN Profiles needs these packages:\n  %s\n\n' "${missing[*]}"
+      gum confirm --default=false --affirmative Install --negative Cancel "Install with Omarchy?" || exit 130
+      omarchy pkg add "${missing[@]}"
+      check_packages
+      if (( ${#missing[@]} )); then
+        echo "Still missing: ${missing[*]}" >&2
+        exit 1
+      fi
+    fi
+    echo "OpenVPN Profiles dependencies are installed."
+    omarchy-shell rmarchei.openvpn refresh >/dev/null 2>&1 || true
+    ;;
+  *) echo "Usage: $0 check|setup" >&2; exit 1 ;;
+esac

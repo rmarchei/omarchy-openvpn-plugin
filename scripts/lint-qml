@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+plugin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+imports=$(mktemp -d)
+trap 'rm -rf -- "$imports"' EXIT
+
+# Quickshell maps its shell directory to qs.* at runtime. Give qmllint
+# the same module layout without adding symlinks to the plugin.
+ln -sr -- "${OMARCHY_PATH:-/usr/share/omarchy}/shell" "$imports/qs"
+/usr/lib/qt6/bin/qmllint -I "$imports" --syntax error --import error "$plugin_dir"/*.qml

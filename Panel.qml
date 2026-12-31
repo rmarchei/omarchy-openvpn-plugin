@@ -1,7 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -263,7 +264,7 @@ Panel {
   function saveCredentials() {
     var labels = { username: "Username", password: "Password", "cert-pass": "Key passphrase" }
     var values = { username: usernameText.trim(), password: passwordText, "cert-pass": passphraseText }
-    for (var index = 0; index < editFields.length; index++) {
+    for (let index = 0; index < editFields.length; index++) {
       if (values[editFields[index]] === "") {
         errorMessage = labels[editFields[index]] + " is required"
         return
@@ -397,12 +398,12 @@ Panel {
       var sampled = Date.now() / 1000
       var next = {}
       var lines = String(trafficOutput.text || "").split("\n")
-      for (var index = 0; index < lines.length; index++) {
-        var fields = lines[index].trim().split(/\s+/)
+      for (let index = 0; index < lines.length; index++) {
+        const fields = lines[index].trim().split(/\s+/)
         if (fields.length < 3) continue
-        var sample = { rx: Number(fields[1]), tx: Number(fields[2]), time: sampled }
+        const sample = { rx: Number(fields[1]), tx: Number(fields[2]), time: sampled }
         if (!isFinite(sample.rx) || !isFinite(sample.tx)) continue
-        var previous = root.traffic[fields[0]]
+        const previous = root.traffic[fields[0]]
         if (previous && sampled > previous.time && sample.rx >= previous.rx && sample.tx >= previous.tx) {
           sample.rxRate = (sample.rx - previous.rx) / (sampled - previous.time)
           sample.txRate = (sample.tx - previous.tx) / (sampled - previous.time)

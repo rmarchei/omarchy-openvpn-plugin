@@ -28,6 +28,34 @@ jobs:
       - name: Validate manifest JSON
         run: python -m json.tool manifest.json >/dev/null
 
+  qml:
+    name: QML and Omarchy validation
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - name: Install Qt, Quickshell and validation tools
+        run: pacman -Syu --needed --noconfirm git jq qt6-declarative quickshell
+      - uses: actions/checkout@v7
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check out the Omarchy validator and QML modules
+        uses: actions/checkout@v7
+        with:
+          repository: omacom/omarchy
+          ref: 470ba00c2fc246eaa5903863d9a81c48225687e1 # v4.6.3
+          path: omarchy
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bin/omarchy-plugin-validate
+            /shell/Commons/
+            /shell/Ui/
+      - name: Validate the plugin
+        run: omarchy/bin/omarchy-plugin-validate plugin
+      - name: Lint QML
+        run: OMARCHY_PATH="$PWD/omarchy" plugin/scripts/lint-qml
+
   ruff:
     name: Ruff
     runs-on: ubuntu-latest

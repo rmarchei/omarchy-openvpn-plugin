@@ -115,6 +115,7 @@ The shell notices changed plugin files and rebuilds the widget, but it rebuilds 
    You can choose a different directory in the Omarchy bar settings; it is created if it does not exist.
 2. Each profile in the panel shows its auth type and whether it is ready.
 3. Click a profile, or its connect icon. If secrets are missing, the panel asks for exactly the fields that profile needs and saves them to the keyring before connecting.
+4. To cancel a pending connection, click the profile again or click **×**. Other profiles stay available once NetworkManager finishes cancelling.
 
 The shield in the bar and panel header shows a check mark when at least one VPN is connected. It stays outlined while the first connection is starting. The bar icon changes to the theme’s urgent color if an error occurs.
 
@@ -126,10 +127,11 @@ Middle-click the bar icon, or press `r` in the panel, to refresh.
 | --- | --- |
 | Add profile (`+`, `a`) | always |
 | Connect | profile is disconnected and has no problems |
+| Cancel connection | the widget is connecting that profile |
 | Rename | profile is disconnected |
 | Edit credentials / key passphrase | profile needs secrets |
 | Delete (click twice) | profile is disconnected |
-| Disconnect | profile is connected or connecting |
+| Disconnect | profile is connected or connecting outside the widget |
 
 **Delete** removes the NetworkManager connection, the profile's keyring secrets, its custom name, the certificate files NetworkManager extracted for it, and the profile file itself. It also removes the certificate and key files the profile references from its own folder, unless another profile in the profile directory still uses them, and then the folder if that leaves it empty. Unrelated files in the folder and anything outside the profile directory are never touched.
 

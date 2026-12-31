@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -97,7 +99,11 @@ class ConfigInfo:
 
 def run(command: list[str], *, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
-        result = subprocess.run(command, input=input_text, text=True, capture_output=True, check=False)
+        # The widget keeps stdin open to cancel a connection. Subcommands
+        # must not consume that channel or accidentally inherit it.
+        result = subprocess.run(
+            command, input=input_text, stdin=subprocess.DEVNULL if input_text is None else None, text=True, capture_output=True, check=False
+        )
     except FileNotFoundError as error:
         raise WidgetError(f"Required command not found: {command[0]}") from error
     if check and result.returncode != 0:
@@ -663,6 +669,31 @@ def disconnect_managed(state: dict[str, dict[str, Any]], *, keep: Path | None = 
     return stopped
 
 
+def cancel_requested() -> bool:
+    return bool(select.select([sys.stdin], [], [], 0)[0]) and sys.stdin.readline().strip() == "cancel"
+
+
+def activate_cancellable(command: list[str], uuid: str) -> bool:
+    """Keep the backend alive to clean up, even if the widget cancels nmcli up."""
+    if cancel_requested():
+        return False
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        activation = worker.submit(run, command)
+        while not activation.done():
+            wait([activation], timeout=0.15)
+            if not cancel_requested():
+                continue
+            # A click can arrive before NetworkManager registers the request.
+            # Wait for this UUID to appear rather than losing an early down.
+            while not activation.done() and not is_up(nm_connections().get(uuid)):
+                wait([activation], timeout=0.15)
+            if not activation.done() or activation.exception() is None:
+                run(["nmcli", "connection", "down", "uuid", uuid])
+            return False
+        activation.result()  # Propagate ordinary activation failures.
+        return True
+
+
 def command_connect(args: argparse.Namespace) -> None:
     path = require_config(args.config)
     info = inspect_config(path)
@@ -710,6 +741,8 @@ def command_connect(args: argparse.Namespace) -> None:
         modify += ["ipv4.never-default", "no", "ipv6.never-default", "no"]
         split_changed = True
 
+    if args.cancellable and cancel_requested():
+        emit({"ok": True, "cancelled": True, "message": f"Cancelled connection to {name}"})
     stopped = disconnect_managed(state, keep=path) if args.exclusive else []
     if modify:
         # Keep session overrides in memory. The restore below commits the
@@ -729,7 +762,11 @@ def command_connect(args: argparse.Namespace) -> None:
             with os.fdopen(descriptor, "w") as stream:
                 stream.writelines(lines)
             command += ["passwd-file", password_file]
-        run(command)
+        if args.cancellable:
+            connected = activate_cancellable(command, uuid)
+        else:
+            run(command)
+            connected = True
     finally:
         if password_file:
             Path(password_file).unlink(missing_ok=True)
@@ -737,10 +774,10 @@ def command_connect(args: argparse.Namespace) -> None:
             # Report a failed restore without masking an activation error.
             run(["nmcli", "connection", "modify", "uuid", uuid, *restore], check=sys.exception() is None)
 
-    message = f"Connected to {name}"
+    message = f"Connected to {name}" if connected else f"Cancelled connection to {name}"
     if stopped:
         message += f" (disconnected {', '.join(stopped)})"
-    emit({"ok": True, "message": message})
+    emit({"ok": True, "message": message, "cancelled": not connected})
 
 
 def command_disconnect(args: argparse.Namespace) -> None:
@@ -1115,6 +1152,7 @@ def parser() -> argparse.ArgumentParser:
         action_parser.add_argument("--config", required=True)
         action_parser.add_argument("--config-dir", help="profiles directory, used for default names and to scope delete")
         if name == "connect":
+            action_parser.add_argument("--cancellable", action="store_true", help="accept a cancel line on stdin during activation")
             action_parser.add_argument(
                 "--exclusive",
                 action="store_true",

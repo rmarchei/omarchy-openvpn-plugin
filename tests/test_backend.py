@@ -9,6 +9,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import call, patch
 
@@ -359,6 +360,58 @@ class ConnectTests(TempDirTestCase):
         run, _written, _result = self.connect(path, {str(path): {"uuid": "u1"}}, {}, "--auto-reconnect", persistent="yes")
         self.assertEqual(len(run.call_args_list), 2)
         self.assertEqual(run.call_args_list[-1], call(["nmcli", "connection", "up", "uuid", "u1"]))
+
+    def test_early_cancel_does_not_disconnect_other_profiles(self):
+        path = self.write("c.ovpn", CLIENT)
+        state = {str(path): {"uuid": "u1"}, "other": {"uuid": "u2"}}
+        with patch.object(module, "cancel_requested", return_value=True):
+            run, _, result = self.connect(path, state, {}, "--cancellable", "--exclusive")
+        self.assertTrue(result["cancelled"])
+        run.assert_not_called()
+
+    def test_cancel_during_activation_uses_same_uuid_and_cleans_up(self):
+        path = self.write("c.ovpn", CLIENT + "auth-user-pass\n")
+        args = module.parser().parse_args(["connect", "--config", str(path), "--cancellable", "--auto-reconnect"])
+        started, stopped = Event(), Event()
+        passwords = []
+
+        def fake_run(command, **_kwargs):
+            if "up" in command:
+                passwords.append(Path(command[-1]))
+                started.set()
+                if not stopped.wait(4):
+                    raise AssertionError("nmcli up did not receive a matching down")
+                raise module.WidgetError("Activation failed because of cancellation")
+            if "down" in command:
+                self.assertEqual(command, ["nmcli", "connection", "down", "uuid", "u1"])
+                self.assertTrue(passwords[0].exists())
+                stopped.set()
+            return CompletedProcess(command, 0, stdout="no\n")
+
+        inactive = connection("u1", "Example")
+        activating = connection("u1", "Example", "activating")
+        with (
+            patch.object(module, "secret_lookup", side_effect=["alice", "password"]),
+            patch.object(module, "load_state", return_value={str(path): {"uuid": "u1"}}),
+            patch.object(module, "nm_connections", side_effect=[inactive, inactive, activating]),
+            patch.object(module, "run", side_effect=fake_run) as run,
+            patch.object(module, "cancel_requested", side_effect=started.is_set),
+            patch("sys.stdout", io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            module.command_connect(args)
+        self.assertTrue(stopped.is_set())
+        self.assertTrue(json.loads(output.getvalue())["cancelled"])
+        self.assertFalse(passwords[0].exists())
+        restore = ["nmcli", "connection", "modify", "uuid", "u1", "vpn.persistent", "no", "vpn.user-name", ""]
+        self.assertEqual(run.call_args.args[0], restore)
+
+    def test_cancellable_activation_preserves_success_and_failure(self):
+        with patch.object(module, "cancel_requested", return_value=False), patch.object(module, "run") as run:
+            self.assertTrue(module.activate_cancellable(["up"], "u1"))
+            run.side_effect = module.WidgetError("bad credentials")
+            with self.assertRaisesRegex(module.WidgetError, "bad credentials"):
+                module.activate_cancellable(["up"], "u1")
 
     def test_failed_activation_restores_persistence_and_clears_credentials(self):
         path = self.write("c.ovpn", CLIENT + "auth-user-pass\n")

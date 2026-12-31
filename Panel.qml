@@ -55,6 +55,7 @@ Panel {
   readonly property string shownError: errorMessage !== "" ? errorMessage : listErrorMessage
   property string actionKind: ""
   property string actionPath: ""
+  property bool cancelling: false
   property string actionInput: ""
   property bool connectAfterSave: false
 
@@ -101,6 +102,7 @@ Panel {
   }
 
   function heroMeta() {
+    if (cancelling) return "Cancelling"
     if (connecting) return "Connecting"
     if (activeProfiles.length > 1) return activeProfiles.length + " connected"
     return anyActive ? "Connected" : "Disconnected"
@@ -151,7 +153,7 @@ Panel {
   }
 
   function statusLabel(profile) {
-    if (actionPath === profile.path && actionKind === "connect") return "Connecting…"
+    if (actionPath === profile.path && actionKind === "connect") return cancelling ? "Cancelling…" : "Connecting…"
     if (actionPath === profile.path && actionKind === "disconnect") return "Disconnecting…"
     if (profile.state === "activating") return "Connecting…"
     if (profile.active) return "Connected"
@@ -227,9 +229,12 @@ Panel {
     if (kind === "disconnect-all") return [helperPath, kind]
     if (kind === "add-profile") return [helperPath, kind, "--source", path, "--config-dir", configDirectory]
     var command = [helperPath, kind, "--config", path, "--config-dir", configDirectory]
-    if (kind === "connect" && singleConnection) command.push("--exclusive")
-    if (kind === "connect" && autoReconnect) command.push("--auto-reconnect")
-    if (kind === "connect" && splitTunnel) command.push("--split-tunnel")
+    if (kind === "connect") {
+      command.push("--cancellable")
+      if (singleConnection) command.push("--exclusive")
+      if (autoReconnect) command.push("--auto-reconnect")
+      if (splitTunnel) command.push("--split-tunnel")
+    }
     return command
   }
 
@@ -256,7 +261,14 @@ Panel {
   }
 
   function activate(profile) {
-    if (!profile || actionProcess.running) return
+    if (!profile) return
+    if (actionProcess.running) {
+      if (actionKind === "connect" && actionPath === profile.path && !cancelling) {
+        cancelling = true
+        if (actionProcess.processId) actionProcess.write("cancel\n")
+      }
+      return
+    }
     deletePath = ""
     if (profile.active || profile.state === "activating") runAction("disconnect", profile.path)
     else if (profile.problems.length > 0) errorMessage = profile.problems[0]
@@ -382,7 +394,8 @@ Panel {
     stdout: StdioCollector { id: actionOutput; waitForEnd: true }
     stderr: StdioCollector { id: actionError; waitForEnd: true }
     onStarted: {
-      if (root.actionInput !== "") {
+      if (root.cancelling) write("cancel\n")
+      else if (root.actionInput !== "") {
         write(root.actionInput)
         root.actionInput = ""
       }
@@ -390,16 +403,21 @@ Panel {
     onExited: function(exitCode) {
       var completedKind = root.actionKind
       var completedPath = root.actionPath
+      var cancelled = root.cancelling
       var shouldConnect = completedKind === "save-credentials" && root.connectAfterSave
       var result = root.parseResult(actionOutput.text)
       root.actionKind = ""
       root.actionPath = ""
+      root.cancelling = false
       if (exitCode === 0 && result.ok) {
         root.message = result.message || "Done"
         root.errorMessage = ""
         if (completedKind === "save-credentials") root.closeCredentials()
         if (completedKind === "rename") root.closeRename()
-        if (shouldConnect) Qt.callLater(function() { root.runAction("connect", completedPath) })
+        // The request can cross a successful activation while the backend
+        // restores profile settings. Honour that late click as a disconnect.
+        if (cancelled && !result.cancelled) Qt.callLater(function() { root.runAction("disconnect", completedPath) })
+        else if (shouldConnect) Qt.callLater(function() { root.runAction("connect", completedPath) })
         else root.refresh()
       } else {
         root.errorMessage = result.error || String(actionError.text || "OpenVPN action failed").trim()
@@ -628,8 +646,8 @@ Panel {
               CursorSurface {
                 id: profileItem
                 required property var modelData
-                readonly property bool busy: root.actionPath === modelData.path
-                readonly property bool live: modelData.active || modelData.state === "activating"
+                readonly property bool pending: root.actionKind === "connect" && root.actionPath === modelData.path
+                readonly property bool live: pending || modelData.active || modelData.state === "activating"
                 readonly property bool confirmingDelete: root.deletePath === modelData.path
                 readonly property var details: modelData.details || ({})
                 width: parent.width
@@ -744,13 +762,13 @@ Panel {
 
                     PanelActionButton {
                       visible: profileItem.live
-                      enabled: !profileItem.busy
-                      iconText: "󰍃"
-                      tooltipText: "Disconnect"
+                      enabled: profileItem.pending ? !root.cancelling : !actionProcess.running
+                      iconText: profileItem.pending ? "󰅖" : "󰍃"
+                      tooltipText: profileItem.pending ? "Cancel connection" : "Disconnect"
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       Layout.alignment: Qt.AlignVCenter
-                      onClicked: root.runAction("disconnect", profileItem.modelData.path)
+                      onClicked: root.activate(profileItem.modelData)
                     }
                   }
 
